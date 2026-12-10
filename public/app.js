@@ -6,6 +6,17 @@ import { mountSatellite } from './satellite.js';
 import { mountTracking } from './tracking.js';
 const $ = s => document.querySelector(s);
 const app = $('#app');
+const initEmbedMode = () => {
+  try {
+    const p = new URLSearchParams(location.search);
+    if (p.get('embed') === '1') sessionStorage.setItem('aitue_embed', '1');
+    else if (p.get('embed') === '0') sessionStorage.removeItem('aitue_embed');
+    if (p.get('embed') === '1' || (window.self !== window.top && sessionStorage.getItem('aitue_embed') === '1')) {
+      document.documentElement.classList.add('is-embedded');
+    }
+  } catch {}
+};
+initEmbedMode();
 const initialView=()=>({'sistema':'sistema','gestion-gb':'gb','reporte-satelital':'satellite','trackeo-video':'tracking','centro-alertas':'alertas'})[new URLSearchParams(location.search).get('app')]||'inicio';
 let state, view=initialView(), disposeModule=()=>{};
 const roleNames = {superadmin:'Superadministrador',admin:'Administrador',controlador:'Controlador',usuario:'Usuario final'};

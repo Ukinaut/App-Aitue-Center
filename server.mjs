@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -57,7 +57,8 @@ const wialonClient=createWialonClient();
 const trackingWorker=createTrackingWorker({db,client:wialonClient,intervalMinutes:Number(process.env.WIALON_SYNC_INTERVAL_MINUTES??5),log,onPositions:scheduleTrackingEvaluation});
 const digest = token => createHash('sha256').update(token).digest('hex');
 const attempts = new Map();
-setInterval(() => { const now = Date.now(); for (const [key, v] of attempts) if (v.until < now) attempts.delete(key); db.prepare('DELETE FROM sessions WHERE expires<?').run(now); }, 60000).unref();
+const usedSsoNonces = new Map();
+setInterval(() => { const now = Date.now(); for (const [key, v] of attempts) if (v.until < now) attempts.delete(key); for (const [n, exp] of usedSsoNonces) if (exp < now) usedSsoNonces.delete(n); db.prepare('DELETE FROM sessions WHERE expires<?').run(now); }, 60000).unref();
 function limit(key,max=15,windowMs=15*60000) { const now = Date.now(); let v = attempts.get(key); if (!v || v.until < now) { v = { count: 0, until: now + windowMs }; attempts.set(key, v); } return ++v.count <= max; }
 function transaction(fn) { db.exec('BEGIN IMMEDIATE'); try { const value = fn(); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }
 function fail(status, message) { throw Object.assign(new Error(message), { status }); }
@@ -131,6 +132,36 @@ const server = http.createServer(async (req, res) => {
     const session = rawToken ? db.prepare('SELECT user_id FROM sessions WHERE token=? AND expires>?').get(digest(rawToken), Date.now()) : null;
     const actor = users.find(u => u.id === session?.user_id && u.active);
     const newSession = id => { const token = randomBytes(32).toString('hex'); db.prepare('INSERT INTO sessions VALUES (?,?,?)').run(digest(token), id, Date.now()+8*3600000); res.setHeader('Set-Cookie', cookie(token, 8*3600)); };
+    if (url.pathname === '/api/sso/synfa' && req.method === 'GET') {
+      const secret = (process.env.SYNFA_SSO_SECRET || '').trim();
+      if (!secret) fail(404, 'SSO no habilitado.');
+      const rawNext = url.searchParams.get('next') || '/';
+      const safeNext = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/';
+      const tok = url.searchParams.get('token') || '';
+      const dot = tok.indexOf('.');
+      if (dot > 0) {
+        const p64 = tok.slice(0, dot), sig = tok.slice(dot + 1);
+        const expected = createHmac('sha256', secret).update(p64).digest('base64url');
+        const a = Buffer.from(sig), bSig = Buffer.from(expected);
+        if (a.length === bSig.length && timingSafeEqual(a, bSig)) {
+          try {
+            const data = JSON.parse(Buffer.from(p64, 'base64url').toString('utf8'));
+            const now = Date.now();
+            if (data && typeof data.email === 'string' && typeof data.nonce === 'string' && Number(data.exp) > now && !usedSsoNonces.has(data.nonce)) {
+              usedSsoNonces.set(data.nonce, Number(data.exp));
+              const row = db.prepare('SELECT * FROM users WHERE lower(email)=? AND active=1').get(data.email.trim().toLowerCase());
+              if (row) {
+                if (rawToken) db.prepare('DELETE FROM sessions WHERE token=?').run(digest(rawToken));
+                newSession(row.id);
+                log(row, 'Inició sesión vía SSO SYNFA', row.name);
+              }
+            }
+          } catch {}
+        }
+      }
+      res.writeHead(302, { Location: safeNext, 'Cache-Control': 'no-store' });
+      return res.end();
+    }
     if (url.pathname === '/api/status' && req.method === 'GET') return send(200, { needsSetup: users.length === 0, user: actor || null });
     if (url.pathname === '/api/setup' && req.method === 'POST') {
       if (users.length) fail(403, 'La configuración inicial ya fue realizada.');

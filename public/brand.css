@@ -129,3 +129,17 @@ dialog { background: #fff; border-color: #c6d7e8; color: #244466; box-shadow: 0 
 .access-dialog .login-form h2 { padding-right: 24px; }
 .access-close { position: absolute; top: 16px; right: 16px; }
 @media (max-width: 600px) { .access-dialog { padding: 24px; } }
+
+/* Modo embebido limpio dentro de SYNFA (/operativa?embed=1) */
+html.is-embedded .hud-header,
+html.is-embedded .corporate-footer,
+html.is-embedded #body-particles {
+  display: none !important;
+}
+html.is-embedded .shell {
+  min-height: 100svh;
+}
+html.is-embedded .main {
+  max-width: 100%;
+  padding: 16px 20px 28px;
+}
