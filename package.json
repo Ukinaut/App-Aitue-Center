@@ -9,13 +9,17 @@
     "test": "node --test",
     "backup": "node --env-file-if-exists=.env scripts/backup.mjs create",
     "backup:verify": "node --env-file-if-exists=.env scripts/backup.mjs verify",
-    "backup:restore": "node --env-file-if-exists=.env scripts/backup.mjs restore"
+    "backup:restore": "node --env-file-if-exists=.env scripts/backup.mjs restore",
+    "setup:telespazio": "powershell -NoProfile -File scripts/setup-telespazio.ps1",
+    "import:telespazio": "node --env-file-if-exists=.env scripts/import-telespazio.mjs",
+    "import:innova": "node --env-file-if-exists=.env scripts/import-innova.mjs"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
     "hls.js": "1.7.3",
+    "leaflet.markercluster": "1.5.3",
     "polygon-clipping": "0.15.7"
   }
 }

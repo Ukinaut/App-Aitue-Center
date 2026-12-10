@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { initializeTracking, handleTracking, TRACKING_APP } from '../tracking.mjs';
+import {handleTracking} from '../tracking.controller.mjs';
+import {initializeStore as initializeTracking,TRACKING_APP} from '../tracking.store.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -112,6 +113,13 @@ test('Trackeo: registro integrado, sesión, acceso por aplicación y bloqueo de 
   const root=client(),viewer=client(),password='Tracking-test-pass-2026';
   assert.equal((await viewer.call('tracking/dashboard')).status,401);
   await root.call('setup',{name:'Root',email:'root@tracking.test',password});
+  if(!process.env.WIALON_TOKEN){
+    const unavailable=await root.call('tracking/integrations/wialon/sync',{});
+    assert.equal(unavailable.status,409);assert.match(unavailable.data.error,/WIALON_TOKEN/);
+  }
+  for(const asset of ['leaflet.markercluster.js','MarkerCluster.css']){
+    assert.equal((await fetch(origin+'/vendor/leaflet-markercluster/'+asset)).status,200);
+  }
   assert.equal((await root.call('apps/'+TRACKING_APP+'/launch')).data.url,'/?app=trackeo-video');
   await root.call('users',{name:'Viewer',email:'viewer@tracking.test',password,role:'usuario',apps:[],can_create:false});
   await viewer.call('login',{email:'viewer@tracking.test',password});assert.equal((await viewer.call('tracking/dashboard')).status,403);

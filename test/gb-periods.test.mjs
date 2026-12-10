@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {initializeGb,handleGb,GB_APP} from '../gb.mjs';
 import {nextGbMonth,gbToday,renewGbCycles} from '../gb-periods.mjs';
-import {initializeTracking} from '../tracking.mjs';
+import {initializeStore as initializeTracking} from '../tracking.store.mjs';
 import {initializeAlerts,evaluateAlerts} from '../alerts.mjs';
 function fixture(t){
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());db.exec('PRAGMA foreign_keys=ON;CREATE TABLE users(id TEXT PRIMARY KEY,name TEXT,role TEXT);CREATE TABLE apps(id TEXT PRIMARY KEY,name TEXT,description TEXT,url TEXT,color TEXT);');

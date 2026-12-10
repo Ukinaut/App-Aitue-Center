@@ -23,6 +23,7 @@ test('Operación HTTP: salud mínima, permisos exclusivos, respaldo auditado y r
   await admin.call('/api/login','POST',{email:'admin@operations.test',password});
   assert.equal((await admin.call('/api/operations/status')).status,403);assert.equal((await admin.call('/api/operations/backups','POST',{})).status,403);
   const status=await root.call('/api/operations/status');assert.equal(status.status,200);assert.equal(status.body.backups.enabled,false);assert.equal(status.body.database.ready,true);assert.ok(!JSON.stringify(status).includes(dir));assert.ok(!JSON.stringify(status).includes(password));
+  assert.equal(status.body.receiver.enabled,false);assert.equal(status.body.receiver.ready,false);assert.equal(status.body.receiver.connected_devices,0);assert.ok(Number.isInteger(status.body.receiver.port));assert.deepEqual(status.body.receiver.rejected_counts,{authentication:0,format:0,limits:0,storage:0});
   const result=await root.call('/api/operations/backups','POST',{});assert.equal(result.status,201);assert.ok(result.body.id);await verifyBackup(path.join(dir,'backups',result.body.id));
   assert.equal((await root.call('/api/operations/backups','POST',{})).status,429);
   const dashboard=await root.call('/api/dashboard');assert.ok(dashboard.body.audit.some(a=>a.action==='Creó respaldo verificado'));

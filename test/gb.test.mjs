@@ -17,6 +17,9 @@ test('Gestión GB: saldos, reportes, asignaciones y aislamiento entre controlado
   const client=()=>({cookie:'',async call(route,body,method=body?'POST':'GET'){const response=await fetch(origin+'/api/'+route,{method,headers:{'Content-Type':'application/json','X-Aitue-Request':'1',Cookie:this.cookie},...(body?{body:JSON.stringify(body)}:{})});const cookie=response.headers.get('set-cookie');if(cookie)this.cookie=cookie.split(';')[0];return {status:response.status,data:await response.json()};}});
   const root=client(),admin=client(),reader=client(),controller=client(),outside=client();
   const password='GB-test-password-2026';
+  const dashboardAsset=await fetch(origin+'/gb-provider-dashboard.js');
+  assert.equal(dashboardAsset.status,200);assert.match(dashboardAsset.headers.get('content-type'),/javascript/);
+  assert.match(await dashboardAsset.text(),/export function providerDashboard/);
   assert.equal((await root.call('gb/dashboard')).status,401);
   await root.call('setup',{name:'Root',email:'root@gb.test',password});
   const rootId=(await root.call('dashboard')).data.user.id;

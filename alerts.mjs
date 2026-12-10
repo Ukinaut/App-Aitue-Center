@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {renewGbCycles,gbChannel} from './gb-periods.mjs';
+import {normalizeFencePolygon,pointInFencePolygon} from './public/geofence-geometry.js';
 const GB='aitue-gestion-gb',TRK='aitue-trackeo-video';
 const manager=a=>['superadmin','admin'].includes(a.role);
 const has=(a,app)=>a.role==='superadmin'||a.apps.includes(app);
@@ -13,8 +14,12 @@ export function initializeAlerts(db){
     CREATE INDEX IF NOT EXISTS alert_events_time ON alert_events(created_at DESC,id);
     CREATE TABLE IF NOT EXISTS alert_conditions(key TEXT PRIMARY KEY,active INTEGER NOT NULL,event_id TEXT REFERENCES alert_events(id));
     CREATE TABLE IF NOT EXISTS alert_actions(id INTEGER PRIMARY KEY,event_id TEXT NOT NULL REFERENCES alert_events(id),actor_id TEXT NOT NULL REFERENCES users(id),action TEXT NOT NULL,created_at TEXT NOT NULL);`);
+  const zoneColumns=new Set(db.prepare('PRAGMA table_info(alert_zones)').all().map(c=>c.name));
+  if(!zoneColumns.has('shape'))db.exec("ALTER TABLE alert_zones ADD COLUMN shape TEXT NOT NULL DEFAULT 'circle'");
+  if(!zoneColumns.has('geometry_json'))db.exec('ALTER TABLE alert_zones ADD COLUMN geometry_json TEXT');
 }
 export function inAlertZone(lat,lon,zone){
+  if(zone.shape==='polygon')return pointInFencePolygon(lat,lon,zone.geometry||JSON.parse(zone.geometry_json));
   const r=Math.PI/180,a=Math.sin((lat-zone.lat)*r/2)**2+Math.cos(lat*r)*Math.cos(zone.lat*r)*Math.sin((lon-zone.lon)*r/2)**2;
   return 6371*2*Math.asin(Math.min(1,Math.sqrt(a)))<=zone.radius;
 }
@@ -41,12 +46,12 @@ export function evaluateAlerts(db,now=Date.now()){
     const units=db.prepare('SELECT * FROM tracking_units WHERE active=1').all();
     for(const u of units){
       const devices=db.prepare('SELECT id,created_at FROM tracking_devices WHERE unit_id=?').all(u.id);if(!devices.length)continue;
-      db.prepare('INSERT OR IGNORE INTO alert_tracking_rules(unit_id,stale_minutes,created_at,updated_at) VALUES (?,30,?,?)').run(u.id,stamp,stamp);
+      db.prepare('INSERT OR IGNORE INTO alert_tracking_rules(unit_id,stale_minutes,speed_limit,created_at,updated_at) VALUES (?,30,110,?,?)').run(u.id,u.created_at,stamp);
       const rule=db.prepare('SELECT * FROM alert_tracking_rules WHERE unit_id=?').get(u.id);
-      const latest=db.prepare(`SELECT p.* FROM tracking_positions p JOIN tracking_devices d ON d.id=p.device_id AND d.unit_id=p.unit_id WHERE p.unit_id=? AND p.source IN ('rinho','wialon') AND p.recorded_at<=? ORDER BY p.recorded_at DESC,p.id DESC LIMIT 1`).get(u.id,stamp);
+      const latest=db.prepare(`SELECT p.* FROM tracking_positions p JOIN tracking_devices d ON d.id=p.device_id AND d.unit_id=p.unit_id WHERE p.unit_id=? AND p.source IN ('rinho','wialon','direct') AND p.recorded_at<=? ORDER BY p.recorded_at DESC,p.id DESC LIMIT 1`).get(u.id,stamp);
       const reference=latest?.recorded_at||devices.map(d=>d.created_at).sort().at(-1),age=Math.max(0,(now-Date.parse(reference))/60000);
       if(rule.stale_minutes!==null)condition('stale:'+u.id,Number.isFinite(age)&&age>=rule.stale_minutes,'tracking',u.id,'stale','warning',{minutes:Math.floor(age),threshold:rule.stale_minutes,last_sample:latest?.recorded_at||null,reference,source:latest?.source||null});
-      const samples=(cursorAt,cursorId,from)=>db.prepare(`SELECT p.* FROM tracking_positions p JOIN tracking_devices d ON d.id=p.device_id AND d.unit_id=p.unit_id WHERE p.unit_id=? AND p.source IN ('rinho','wialon') AND p.recorded_at>=? AND p.recorded_at<=? AND (p.recorded_at>? OR (p.recorded_at=? AND p.id>?)) ORDER BY p.recorded_at,p.id LIMIT 1000`).all(u.id,from,stamp,cursorAt||'',cursorAt||'',cursorId);
+      const samples=(cursorAt,cursorId,from)=>db.prepare(`SELECT p.* FROM tracking_positions p JOIN tracking_devices d ON d.id=p.device_id AND d.unit_id=p.unit_id WHERE p.unit_id=? AND p.source IN ('rinho','wialon','direct') AND p.recorded_at>=? AND p.recorded_at<=? AND (p.recorded_at>? OR (p.recorded_at=? AND p.id>?)) ORDER BY p.recorded_at,p.id LIMIT 1000`).all(u.id,from,stamp,cursorAt||'',cursorAt||'',cursorId);
       if(rule.speed_limit!==null){
         touched.add('speed:'+u.id);
         const rows=samples(rule.speed_at,rule.speed_id,rule.created_at);
@@ -56,7 +61,7 @@ export function evaluateAlerts(db,now=Date.now()){
       }
       for(const zone of db.prepare('SELECT * FROM alert_zones WHERE unit_id=? AND active=1').all(u.id)){
         const rows=samples(zone.cursor_at,zone.cursor_id,zone.created_at);let inside=zone.inside;
-        for(const p of rows){const current=Number(inAlertZone(p.lat,p.lon,zone));if(inside!==null&&current!==inside&&((current&&zone.on_enter)||(!current&&zone.on_exit)))create('tracking',u.id,current?'enter':'exit','info',{zone_id:zone.id,source:p.source,sample_at:p.recorded_at,radius:zone.radius},p.recorded_at,0);inside=current;}
+        for(const p of rows){const current=Number(inAlertZone(p.lat,p.lon,zone));if(inside!==null&&current!==inside&&((current&&zone.on_enter)||(!current&&zone.on_exit)))create('tracking',u.id,current?'enter':'exit','info',{zone_id:zone.id,source:p.source,sample_at:p.recorded_at,shape:zone.shape,radius:zone.shape==='polygon'?null:zone.radius},p.recorded_at,0);inside=current;}
         if(rows.length){const p=rows.at(-1);db.prepare('UPDATE alert_zones SET cursor_at=?,cursor_id=?,inside=? WHERE id=?').run(p.recorded_at,p.id,inside,zone.id);}
       }
     }
@@ -87,7 +92,7 @@ export function handleAlerts({db,actor,url,method,b,send,fail,transaction,log,no
   }
   if(route==='configuration'&&method==='GET'){
     if(!isManager)fail(403,'Solo los administradores configuran reglas.');
-    return send(200,{gb_percent:canGb?db.prepare('SELECT gb_percent FROM alert_settings WHERE id=1').get().gb_percent:null,units:trk.map(u=>({...u,...(db.prepare('SELECT stale_minutes,speed_limit FROM alert_tracking_rules WHERE unit_id=?').get(u.id)||{stale_minutes:30,speed_limit:null})})),zones:canTrk?db.prepare('SELECT * FROM alert_zones ORDER BY created_at DESC').all():[]});
+    return send(200,{gb_percent:canGb?db.prepare('SELECT gb_percent FROM alert_settings WHERE id=1').get().gb_percent:null,units:trk.map(u=>({...u,...(db.prepare('SELECT stale_minutes,speed_limit FROM alert_tracking_rules WHERE unit_id=?').get(u.id)||{stale_minutes:30,speed_limit:110})})),zones:canTrk?db.prepare('SELECT * FROM alert_zones ORDER BY created_at DESC').all().map(({geometry_json,...z})=>({...z,geometry:geometry_json?JSON.parse(geometry_json):null})):[]});
   }
   const action=route.match(/^events\/([a-z0-9-]+)(?:\/(status))?$/i);
   if(action){
@@ -121,9 +126,11 @@ export function handleAlerts({db,actor,url,method,b,send,fail,transaction,log,no
     const old=zone[1]?db.prepare('SELECT * FROM alert_zones WHERE id=?').get(zone[1]):null;if(zone[1]&&!old)fail(404,'Zona no encontrada.');
     if(!trk.some(u=>u.id===b.unit_id&&(u.active||old?.unit_id===u.id&&b.active===false)))fail(400,'Seleccioná una unidad habilitada.');
     if(typeof b.name!=='string'||!b.name.trim()||b.name.length>80)fail(400,'Ingresá un nombre de zona de hasta 80 caracteres.');
-    const lat=number('lat',-90,90),lon=number('lon',-180,180),radius=number('radius',0.05,1000);
+    const shape=b.shape??'circle';if(!['circle','polygon'].includes(shape))fail(400,'Forma de zona inválida.');
+    const geometry=shape==='polygon'?normalizeFencePolygon(b.geometry):null;
+    const lat=geometry?geometry.coordinates[0][0][1]:number('lat',-90,90),lon=geometry?geometry.coordinates[0][0][0]:number('lon',-180,180),radius=geometry?0:number('radius',0.05,1000);
     if(typeof b.on_enter!=='boolean'||typeof b.on_exit!=='boolean'||!b.on_enter&&!b.on_exit||typeof b.active!=='boolean')fail(400,'Seleccioná los eventos y el estado de la zona.');
-    const id=old?.id||randomUUID();transaction(()=>{if(old)db.prepare('UPDATE alert_zones SET unit_id=?,name=?,lat=?,lon=?,radius=?,on_enter=?,on_exit=?,active=?,created_at=?,cursor_at=NULL,cursor_id=0,inside=NULL WHERE id=?').run(b.unit_id,b.name.trim(),lat,lon,radius,Number(b.on_enter),Number(b.on_exit),Number(b.active),new Date(now).toISOString(),id);else db.prepare('INSERT INTO alert_zones(id,unit_id,name,lat,lon,radius,on_enter,on_exit,active,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id,b.unit_id,b.name.trim(),lat,lon,radius,Number(b.on_enter),Number(b.on_exit),Number(b.active),new Date(now).toISOString());log(actor,old?'Editó zona de alertas':'Creó zona de alertas',id);});return send(old?200:201,{id});
+    const id=old?.id||randomUUID();transaction(()=>{if(old)db.prepare('UPDATE alert_zones SET unit_id=?,name=?,lat=?,lon=?,radius=?,on_enter=?,on_exit=?,active=?,created_at=?,cursor_at=NULL,cursor_id=0,inside=NULL WHERE id=?').run(b.unit_id,b.name.trim(),lat,lon,radius,Number(b.on_enter),Number(b.on_exit),Number(b.active),new Date(now).toISOString(),id);else db.prepare('INSERT INTO alert_zones(id,unit_id,name,lat,lon,radius,on_enter,on_exit,active,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id,b.unit_id,b.name.trim(),lat,lon,radius,Number(b.on_enter),Number(b.on_exit),Number(b.active),new Date(now).toISOString());db.prepare('UPDATE alert_zones SET shape=?,geometry_json=? WHERE id=?').run(shape,geometry?JSON.stringify(geometry):null,id);log(actor,old?'Editó zona de alertas':'Creó zona de alertas',id);});return send(old?200:201,{id});
   }
   fail(404,'Operación de alertas no encontrada.');
 }

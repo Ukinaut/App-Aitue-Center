@@ -2,8 +2,11 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {initializeGb} from '../gb.mjs';
-import {initializeTracking} from '../tracking.mjs';
+import {initializeStore as initializeTracking} from '../tracking.store.mjs';
 import {initializeAlerts,evaluateAlerts,handleAlerts,inAlertZone} from '../alerts.mjs';
+import {normalizeFencePolygon,pointInFencePolygon} from '../public/geofence-geometry.js';
+import {handleTracking} from '../tracking.controller.mjs';
+import {telemetryForUnits} from '../tracking-telemetry.mjs';
 const GB='aitue-gestion-gb',TRK='aitue-trackeo-video',base=Date.parse('2026-10-21T12:00:00.000Z'),stamp=t=>new Date(t).toISOString();
 function fixture(t){
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
@@ -89,4 +92,40 @@ test('Bandeja de alertas: filtros y paginación conservan alcance; estados audit
   f.call('controller','events/'+event.id+'/status','PATCH',{status:'closed'});assert.equal(f.call('controller','dashboard?status=closed').data.total,1);f.call('controller','events/'+event.id+'/status','PATCH',{status:'open'});assert.equal(f.call('controller','events/'+event.id).data.actions.length,3);
   assert.equal(f.call('controller','dashboard','GET',{},[GB]).data.total,0);assert.throws(()=>f.call('controller','events/'+event.id,'GET',{},[GB]),e=>e.status===404);
   assert.throws(()=>f.call('admin','units/u/rule','PATCH',{stale_minutes:30,speed_limit:null},[GB]),e=>e.status===404);
+});
+
+test('Geocercas: valida polígonos simples, incluye bordes y maneja el antimeridiano',()=>{
+  const polygon=coordinates=>({type:'Polygon',coordinates:[coordinates]});
+  const g=normalizeFencePolygon(polygon([[0,0],[1,0],[1,1],[0,1]]));assert.equal(g.coordinates[0].length,5);
+  assert.equal(pointInFencePolygon(.5,.5,g),true);assert.equal(pointInFencePolygon(0,.5,g),true);assert.equal(pointInFencePolygon(.5,2,g),false);
+  const dateline=normalizeFencePolygon(polygon([[179,-1],[-179,-1],[-179,1],[179,1]]));assert.equal(pointInFencePolygon(0,-179.5,dateline),true);assert.equal(pointInFencePolygon(0,179.5,dateline),true);assert.equal(pointInFencePolygon(0,0,dateline),false);
+  for(const bad of [polygon([[0,0],[1,1],[0,1],[1,0]]),polygon([[0,0],[1,0],[0,0],[0,1]]),polygon([[0,0],[1,0],[2,0]]),polygon([[0,0],[181,0],[0,1]]),{type:'Polygon',coordinates:[g.coordinates[0],g.coordinates[0]]},polygon(Array.from({length:102},(_,i)=>[i/100,Math.sin(i)]))])assert.throws(()=>normalizeFencePolygon(bad),e=>e.status===400);
+});
+
+test('GPS directo: reglas iniciales 110/30, umbrales editables, polígonos y avisos sin repetición',t=>{
+  const f=fixture(t);f.unit('u');f.gps('gps','u');f.db.exec("UPDATE tracking_devices SET provider='direct'");
+  const geometry={type:'Polygon',coordinates:[[[0,0],[.01,0],[.01,.01],[0,.01],[0,0]]]};
+  const id=f.call('root','zones','POST',{unit_id:'u',name:'Zona privada de carga',shape:'polygon',geometry,on_enter:true,on_exit:true,active:true}).data.id;
+  f.position('u',base+1000,{lat:.005,lon:.005,speed:111,source:'direct'});f.run(base+1000);
+  const rule=f.db.prepare('SELECT * FROM alert_tracking_rules WHERE unit_id=?').get('u');assert.equal(rule.speed_limit,110);assert.equal(rule.stale_minutes,30);assert.equal(f.events('speed').length,1);
+  f.position('u',base+2000,{lat:.02,lon:.02,speed:110,source:'direct'});f.position('u',base+3000,{lat:.005,lon:.005,speed:100,source:'direct'});f.run(base+4000);f.run(base+5000);
+  assert.equal(f.events('speed').length,1);assert.equal(f.events('speed')[0].condition_active,0);assert.equal(f.events('exit').length,1);assert.equal(f.events('enter').length,1);assert.equal(JSON.parse(f.events('exit')[0].details).shape,'polygon');
+  f.at(base+5000);f.call('root','units/u/rule','PATCH',{speed_limit:130,stale_minutes:5});f.position('u',base+6000,{speed:125,source:'direct'});f.run(base+6000);assert.equal(f.events('speed').length,1);
+  f.position('u',base+7000,{speed:131,source:'direct'});f.run(base+7000);assert.equal(f.events('speed').length,2);f.run(base+7000+5*60000);assert.equal(f.events('stale').length,1);
+  f.at(base+7000+5*60000);const config=f.call('root','configuration').data;assert.equal(config.units[0].speed_limit,130);assert.equal(config.zones[0].shape,'polygon');assert.deepEqual(config.zones[0].geometry,geometry);
+  initializeAlerts(f.db);assert.equal(f.db.prepare('SELECT shape FROM alert_zones WHERE id=?').get(id).shape,'polygon');
+  f.call('root','zones/'+id,'PATCH',{unit_id:'u',name:'Nueva zona',shape:'circle',lat:0,lon:0,radius:1,on_enter:true,on_exit:true,active:true});const changed=f.db.prepare('SELECT * FROM alert_zones WHERE id=?').get(id);assert.equal(changed.shape,'circle');assert.equal(changed.geometry_json,null);assert.equal(changed.inside,null);
+  assert.throws(()=>f.call('controller','zones','POST',{unit_id:'u',shape:'polygon',geometry}),e=>e.status===403);
+});
+
+test('Salud GPS y zonas del mapa: alcance, identidades reservadas y muestra manual independiente',t=>{
+  const f=fixture(t);f.unit('u');f.gps('gps','u');f.unit('other','other');f.gps('gps2','other');f.unit('none');
+  f.call('root','zones','POST',{unit_id:'u',name:'ZONA-PRIVADA-U',lat:0,lon:0,radius:1,on_enter:true,on_exit:true,active:true});
+  f.call('root','zones','POST',{unit_id:'other',name:'ZONA-PRIVADA-OTRA',lat:20,lon:20,radius:1,on_enter:true,on_exit:true,active:true});
+  f.position('u',base+1000,{source:'direct'});f.position('u',base+600000,{source:'manual'});
+  const units=f.db.prepare('SELECT * FROM tracking_units').all();let states=telemetryForUnits(f.db,units,base+600000);assert.equal(states.get('u').state,'recent');assert.equal(states.get('other').state,'never');assert.equal(states.get('none').state,'no_gps');
+  states=telemetryForUnits(f.db,units,base+31*60000);assert.equal(states.get('u').state,'stale');assert.equal(states.get('u').last_sample_at,stamp(base+1000));
+  const call=actor=>handleTracking({db:f.db,actor,users:[],url:new URL('http://local/api/tracking/dashboard'),method:'GET',b:{},send:(status,data)=>data,fail(status,message){throw Object.assign(Error(message),{status});},transaction(){},log(){}});
+  const mine=call({id:'controller',role:'controlador',apps:[TRK]});assert.equal(mine.zones.length,1);assert.equal(mine.zones[0].name,'Zona 1');assert.ok(!JSON.stringify(mine).includes('ZONA-PRIVADA'));assert.ok(!JSON.stringify(mine).includes('KIT-PRIVADO'));assert.equal(mine.units.length,2);assert.equal(mine.telemetry_summary.never,0);
+  assert.equal(call({id:'other',role:'controlador',apps:[TRK]}).zones.length,1);assert.equal(call({id:'root',role:'superadmin',apps:[]}).zones.length,2);
 });

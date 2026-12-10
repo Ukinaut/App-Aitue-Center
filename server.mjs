@@ -8,11 +8,20 @@ import { hashPassword, verifyPassword, roles, canManage, validateGrant } from '.
 import { initializeGb, handleGb } from './gb.mjs';
 import { initializeSatellite, handleSatellite } from './satellite.mjs';
 import { createIndustryStore, handleIndustry } from './industry.mjs';
-import { initializeTracking, handleTracking } from './tracking.mjs';
+import { initializeStore } from './tracking.store.mjs';
+import { handleTracking } from './tracking.controller.mjs';
+import { createWialonClient } from './tracking-wialon.mjs';
+import { createTrackingWorker } from './tracking-worker.mjs';
 import { startTrackingReceiver } from './tracking-receiver.mjs';
+import {ingestCameraMotion} from './tracking-video.mjs';
 import { initializeAlerts, evaluateAlerts, handleAlerts } from './alerts.mjs';
 import { handleExposure } from './exposure.mjs';
 import { createBackupService } from './backups.mjs';
+import { initializeInnova, handleInnova, createInnovaSync } from './innova.mjs';
+import { createInnovaClient } from './innova-client.mjs';
+import {initializeTelespazio,importTelespazio,handleTelespazio,authorizeTelespazio,createTelespazioSync} from './telespazio.mjs';
+import {syncAllProviderInventory} from './gb-provider-inventory.mjs';
+import {createTelespazioClient} from './telespazio-client.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = process.env.DATA_DIR || path.join(root, 'data');
@@ -27,35 +36,49 @@ CREATE TABLE IF NOT EXISTS grants (user_id TEXT REFERENCES users(id), app_id TEX
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (id TEXT PRIMARY KEY, actor_id TEXT, actor_name TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, created_at TEXT NOT NULL);`);
 initializeGb(db);
+initializeInnova(db);
+initializeTelespazio(db);
+syncAllProviderInventory(db);
+const telespazioConnection=createTelespazioSync({db,client:createTelespazioClient({dataDir}),intervalMinutes:Number(process.env.TELESPAZIO_SYNC_INTERVAL_MINUTES??5)});
+const innovaConnection=createInnovaSync({db,client:createInnovaClient(),intervalMinutes:Number(process.env.INNOVA_SYNC_INTERVAL_MINUTES??5)});
 initializeSatellite(db);
-initializeTracking(db);
+initializeStore(db);
 initializeAlerts(db);
 const backupService=createBackupService({db,dataDir,backupDir:path.resolve(process.env.BACKUP_DIR||path.join(dataDir,'backups')),intervalHours:Number(process.env.BACKUP_INTERVAL_HOURS??24)});
 let stopping=false,lastManualBackup=0;
-const trackingReceiver=startTrackingReceiver({db});
 const evaluate=()=>{try{evaluateAlerts(db);}catch(error){console.error('No se pudieron evaluar las alertas.',error.message);}};
+let trackingEvaluationTimer=null;
+const scheduleTrackingEvaluation=()=>{if(trackingEvaluationTimer||stopping)return;trackingEvaluationTimer=setTimeout(()=>{trackingEvaluationTimer=null;if(!stopping)evaluate();},250);trackingEvaluationTimer.unref();};
+const trackingReceiver=startTrackingReceiver({db,onPosition:scheduleTrackingEvaluation});
 evaluate();const evaluationTimer=setInterval(evaluate,30000);evaluationTimer.unref();
 const all = () => db.prepare('SELECT id,name,email,role,parent_id,can_create,active,created_at FROM users ORDER BY created_at').all().map(u => ({ ...u, can_create: !!u.can_create, active: !!u.active, apps: db.prepare('SELECT app_id FROM grants WHERE user_id=?').all(u.id).map(x => x.app_id) }));
 const log = (actor, action, target) => db.prepare('INSERT INTO audit VALUES (?,?,?,?,?,?)').run(randomUUID(), actor?.id ?? null, actor?.name || 'Configuración inicial', action, target, new Date().toISOString());
+const wialonClient=createWialonClient();
+const trackingWorker=createTrackingWorker({db,client:wialonClient,intervalMinutes:Number(process.env.WIALON_SYNC_INTERVAL_MINUTES??5),log,onPositions:scheduleTrackingEvaluation});
 const digest = token => createHash('sha256').update(token).digest('hex');
 const attempts = new Map();
 setInterval(() => { const now = Date.now(); for (const [key, v] of attempts) if (v.until < now) attempts.delete(key); db.prepare('DELETE FROM sessions WHERE expires<?').run(now); }, 60000).unref();
-function limit(key) { const now = Date.now(); let v = attempts.get(key); if (!v || v.until < now) { v = { count: 0, until: now + 15*60000 }; attempts.set(key, v); } return ++v.count <= 15; }
+function limit(key,max=15,windowMs=15*60000) { const now = Date.now(); let v = attempts.get(key); if (!v || v.until < now) { v = { count: 0, until: now + windowMs }; attempts.set(key, v); } return ++v.count <= max; }
 function transaction(fn) { db.exec('BEGIN IMMEDIATE'); try { const value = fn(); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }
 function fail(status, message) { throw Object.assign(new Error(message), { status }); }
-async function body(req) { let raw = ''; for await (const chunk of req) { raw += chunk; if (Buffer.byteLength(raw) > 32768) fail(413, 'Solicitud demasiado grande.'); } try { return JSON.parse(raw || '{}'); } catch { fail(400, 'Solicitud inválida.'); } }
+async function body(req,maxBytes=32768) { let raw = ''; for await (const chunk of req) { raw += chunk; if (Buffer.byteLength(raw) > maxBytes) fail(413, 'Solicitud demasiado grande.'); } try { return JSON.parse(raw || '{}'); } catch { fail(400, 'Solicitud inválida.'); } }
 function details(b) {
   if (typeof b.name !== 'string' || !b.name.trim() || b.name.length > 100) fail(400, 'Ingresá un nombre de hasta 100 caracteres.');
   if (typeof b.email !== 'string' || b.email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email)) fail(400, 'Ingresá un correo válido.');
   if (typeof b.password !== 'string' || b.password.length < 12 || b.password.length > 128) fail(400, 'La contraseña debe tener entre 12 y 128 caracteres.');
 }
+const embedOrigins = (process.env.EMBED_ALLOWED_ORIGINS || '').split(/[\s,]+/).map((s) => s.trim()).filter((s) => /^https?:\/\/[^/\s]+$/i.test(s));
 const server = http.createServer(async (req, res) => {
-  res.setHeader('X-Content-Type-Options','nosniff'); res.setHeader('X-Frame-Options','DENY'); res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://gibs.earthdata.nasa.gov; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+  res.setHeader('X-Content-Type-Options','nosniff');
+  if (embedOrigins.length === 0) res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');
+  const frameAncestors = embedOrigins.length > 0 ? `'self' ${embedOrigins.join(' ')}` : "'none'";
+  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://gibs.earthdata.nasa.gov; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
   const url = new URL(req.url, 'http://localhost');
   if(url.pathname==='/'&&url.searchParams.get('app')==='trackeo-video')res.setHeader('Content-Security-Policy',res.getHeader('Content-Security-Policy')+"; media-src 'self' blob: https: http:; connect-src 'self' https: http:; worker-src 'self' blob:");
   const secure = process.env.COOKIE_SECURE === 'true';
-  const cookie = (value, age) => `aitue_session=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${secure ? '; Secure' : ''}`;
+  const sameSite = embedOrigins.length > 0 ? (secure ? 'None' : 'Lax') : 'Strict';
+  const cookie = (value, age) => `aitue_session=${value}; HttpOnly; SameSite=${sameSite}; Path=/; Max-Age=${age}${secure ? '; Secure' : ''}`;
   const send = (status, payload) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(payload)); };
   try {
     if(['/healthz','/readyz'].includes(url.pathname)){
@@ -68,14 +91,18 @@ const server = http.createServer(async (req, res) => {
       const assets = { '/': ['index.html','text/html'], '/app.js': ['app.js','text/javascript'], '/theme.css': ['theme.css','text/css'], '/favicon.svg': ['favicon.svg','image/svg+xml'], '/fonts/manrope.ttf': ['fonts/manrope.ttf','font/ttf'], '/fonts/syne.ttf': ['fonts/syne.ttf','font/ttf'] };
       Object.assign(assets, {
         '/chrome.js': ['chrome.js','text/javascript'], '/brand.css': ['brand.css','text/css'], '/particles.js': ['particles.js','text/javascript'],
-        '/gb.js': ['gb.js','text/javascript'], '/gb-billing.js': ['gb-billing.js','text/javascript'], '/gb.css': ['gb.css','text/css'],
+        '/gb.js': ['gb.js','text/javascript'], '/gb-billing.js': ['gb-billing.js','text/javascript'], '/gb-provider-dashboard.js': ['gb-provider-dashboard.js','text/javascript'], '/gb.css': ['gb.css','text/css'],
         '/industry.js': ['industry.js','text/javascript'], '/industry.css': ['industry.css','text/css'],
         '/vendor/hls/hls.min.js': ['vendor/hls/hls.min.js','text/javascript'],
+        '/vendor/leaflet-markercluster/leaflet.markercluster.js': ['vendor/leaflet-markercluster/leaflet.markercluster.js','text/javascript'],
+        '/vendor/leaflet-markercluster/MarkerCluster.css': ['vendor/leaflet-markercluster/MarkerCluster.css','text/css'],
         '/reports.js': ['reports.js','text/javascript'], '/reports.css': ['reports.css','text/css'],
+        '/geofence-geometry.js': ['geofence-geometry.js','text/javascript'],
         '/alerts.js': ['alerts.js','text/javascript'], '/alerts.css': ['alerts.css','text/css'],
         '/tracking.js': ['tracking.js','text/javascript'], '/tracking.css': ['tracking.css','text/css'],
         '/exposure.js': ['exposure.js','text/javascript'], '/exposure.css': ['exposure.css','text/css'],
         '/operations.js': ['operations.js','text/javascript'], '/operations.css': ['operations.css','text/css'],
+        '/telespazio.js': ['telespazio.js','text/javascript'], '/innova.js': ['innova.js','text/javascript'], '/innova.css': ['innova.css','text/css'],
         '/satellite.js': ['satellite.js','text/javascript'], '/satellite-geometry.js': ['satellite-geometry.js','text/javascript'], '/satellite.css': ['satellite.css','text/css'],
         '/vendor/leaflet/leaflet.js': ['vendor/leaflet/leaflet.js','text/javascript'], '/vendor/leaflet/leaflet.css': ['vendor/leaflet/leaflet.css','text/css'],
         ...Object.fromEntries(['layers.png','layers-2x.png','marker-icon.png','marker-icon-2x.png','marker-shadow.png'].map(name=>['/vendor/leaflet/images/'+name,['vendor/leaflet/images/'+name,'image/png']])),
@@ -86,11 +113,19 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': `${asset[1]}; charset=utf-8`, 'Cache-Control': 'no-cache' }); res.end(req.method === 'HEAD' ? undefined : readFileSync(path.join(root,'public',asset[0]))); return;
     }
     if (!['GET','POST','PATCH'].includes(req.method)) fail(405, 'Método no permitido.');
+    const cameraEventRoute=url.pathname.match(/^\/api\/video-events\/([a-z0-9-]+)\/motion$/i);
+    if(cameraEventRoute){
+      if(req.method!=='POST')fail(405,'Solo se aceptan eventos por POST.');
+      if(!limit('camera-events:'+req.socket.remoteAddress,120,60000)){res.setHeader('Retry-After','60');fail(429,'Demasiados eventos de cámara. Reintentá en un minuto.');}
+      if(req.headers.origin&&new URL(req.headers.origin).host!==req.headers.host)fail(403,'Origen no permitido.');
+      const result=ingestCameraMotion({db,cameraId:cameraEventRoute[1],authorization:req.headers.authorization,b:await body(req,4096)});
+      return send(result.created?201:200,{ok:true,id:result.id,duplicate:!result.created});
+    }
     if (req.method !== 'GET') {
       if (req.headers['x-aitue-request'] !== '1') fail(403, 'Solicitud no permitida.');
       if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) fail(403, 'Origen no permitido.');
     }
-    const b = req.method === 'GET' ? {} : await body(req);
+    const b = req.method === 'GET' ? {} : await body(req,url.pathname==='/api/gb/telespazio/import'?7*1024*1024:32768);
     const users = all();
     const rawToken = req.headers.cookie?.match(/(?:^|;\s*)aitue_session=([^;]+)/)?.[1];
     const session = rawToken ? db.prepare('SELECT user_id FROM sessions WHERE token=? AND expires>?').get(digest(rawToken), Date.now()) : null;
@@ -116,7 +151,7 @@ const server = http.createServer(async (req, res) => {
     if (!actor) fail(401, 'Iniciá sesión para continuar.');
     if(url.pathname.startsWith('/api/operations/')){
       if(actor.role!=='superadmin')fail(403,'Solo el superadministrador puede consultar la operación del sistema.');
-      if(url.pathname==='/api/operations/status'&&req.method==='GET')return send(200,{checked_at:new Date().toISOString(),uptime_seconds:Math.floor(process.uptime()),database:{ready:!!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='users'").get(),bytes:statSync(path.join(dataDir,'aitue.sqlite')).size},receiver:{enabled:trackingReceiver.status.enabled,ready:trackingReceiver.status.ready},secure_cookies:secure,synced_data_folder:/onedrive/i.test(path.resolve(dataDir)),backups:await backupService.status()});
+      if(url.pathname==='/api/operations/status'&&req.method==='GET')return send(200,{checked_at:new Date().toISOString(),uptime_seconds:Math.floor(process.uptime()),database:{ready:!!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='users'").get(),bytes:statSync(path.join(dataDir,'aitue.sqlite')).size},receiver:{...trackingReceiver.status},secure_cookies:secure,synced_data_folder:/onedrive/i.test(path.resolve(dataDir)),backups:await backupService.status()});
       if(url.pathname==='/api/operations/backups'&&req.method==='POST'){
         if(stopping)fail(503,'El servidor se está deteniendo.');if(Date.now()-lastManualBackup<60000)fail(429,'Esperá un minuto antes de solicitar otro respaldo.');
         lastManualBackup=Date.now();try{const result=await backupService.run();log(actor,'Creó respaldo verificado',result.id);return send(201,result);}catch(error){if(error.status)throw error;console.error('No se pudo completar el respaldo.',error.code||'verification_failed');fail(503,'No se pudo completar el respaldo. Revisá el almacenamiento y la configuración del servidor.');}
@@ -125,7 +160,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/api/alerts/')) return handleAlerts({db,actor,url,method:req.method,b,send,fail,transaction,log});
     if (['/api/exposure/report','/api/exposure/access'].includes(url.pathname)) return await handleExposure({db,actor,url,method:req.method,send,fail,currentActor:()=>db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(digest(rawToken),Date.now())?all().find(u=>u.id===actor.id&&u.active):null});
-    if (url.pathname.startsWith('/api/tracking/')) return await handleTracking({db,actor,users,url,method:req.method,b,send,fail,transaction,log,receiver:trackingReceiver});
+    if(url.pathname==='/api/gb/innova/sync'&&req.method==='POST')return send(200,await innovaConnection.run(actor,()=>db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(digest(rawToken),Date.now())?all().find(u=>u.id===actor.id&&u.active):null));
+    if(url.pathname==='/api/gb/telespazio/sync'&&req.method==='POST')return send(200,await telespazioConnection.run(actor,()=>db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(digest(rawToken),Date.now())?all().find(u=>u.id===actor.id&&u.active):null));
+    if(url.pathname==='/api/gb/telespazio/import'&&req.method==='POST'){
+      authorizeTelespazio(actor);if(typeof b.csv!=='string')fail(400,'Seleccioná una exportación CSV de Telespazio.');
+      return send(201,importTelespazio({db,actor,sourceFile:Buffer.from(b.csv,'utf8'),capturedAt:b.captured_at}));
+    }
+    if(url.pathname.startsWith('/api/gb/telespazio/'))return handleTelespazio({db,actor,url,method:req.method,send,connection:telespazioConnection});
+    if (url.pathname.startsWith('/api/gb/innova/')) return handleInnova({db,actor,url,method:req.method,send,fail,connection:innovaConnection});
+    if (url.pathname.startsWith('/api/tracking/')) return await handleTracking({db,actor,users,url,method:req.method,b,send,fail,transaction,log,receiver:trackingReceiver,service:wialonClient,sync:trackingWorker,currentActor:()=>db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(digest(rawToken),Date.now())?all().find(u=>u.id===actor.id&&u.active):null});
     if (url.pathname.startsWith('/api/industry/')) return handleIndustry({store:industryStore,actor,url,method:req.method,send,fail,res});
     if (url.pathname.startsWith('/api/satellite/')) return await handleSatellite({actor,url,method:req.method,send,fail});
     if (url.pathname.startsWith('/api/gb/')) return handleGb({db,actor,users,url,method:req.method,b,send,fail,transaction,log});
@@ -188,10 +231,10 @@ const server = http.createServer(async (req, res) => {
 });
 const host=process.env.HOST || '0.0.0.0';
 let backupStartup=Promise.resolve();
-server.listen(Number(process.env.PORT || 3100),host,() => {console.log(`AITUE disponible en http://${host}:${server.address().port}`);backupStartup=backupService.start();});
+server.listen(Number(process.env.PORT || 3100),host,() => {console.log(`AITUE disponible en http://${host}:${server.address().port}`);backupStartup=backupService.start();innovaConnection.start();telespazioConnection.start();trackingWorker.start();});
 async function shutdown(){
-  if(stopping)return;stopping=true;clearInterval(evaluationTimer);
+  if(stopping)return;stopping=true;clearInterval(evaluationTimer);clearTimeout(trackingEvaluationTimer);
   const deadline=setTimeout(()=>process.exit(1),30000);deadline.unref();
-  try{const httpClosed=new Promise(resolve=>server.close(resolve));await trackingReceiver.close();await httpClosed;await backupStartup;await backupService.stop();db.close();clearTimeout(deadline);process.exit(0);}catch{process.exit(1);}
+  try{const innovaClosed=innovaConnection.stop(),telespazioClosed=telespazioConnection.stop(),trackingClosed=trackingWorker.stop();const httpClosed=new Promise(resolve=>server.close(resolve));await trackingReceiver.close();await httpClosed;await backupStartup;await backupService.stop();await innovaClosed;await telespazioClosed;await trackingClosed;db.close();clearTimeout(deadline);process.exit(0);}catch{process.exit(1);}
 }
 process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);

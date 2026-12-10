@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {buildExposure,handleExposure,inPublishedArea,exposureOptions,distanceKm} from '../exposure.mjs';
 import {mapAreaCopies} from '../public/satellite-geometry.js';
-import {initializeTracking,TRACKING_APP} from '../tracking.mjs';
+import {initializeStore as initializeTracking,TRACKING_APP} from '../tracking.store.mjs';
 import {SATELLITE_APP} from '../satellite.mjs';
 import {exposureCsv} from '../public/exposure.js';
 const now=Date.parse('2026-10-21T15:00:00Z'),iso=delta=>new Date(now+delta).toISOString();

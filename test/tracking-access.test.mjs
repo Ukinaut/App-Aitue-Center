@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
-import {initializeTracking,handleTracking,TRACKING_APP} from '../tracking.mjs';
+import {handleTracking} from '../tracking.controller.mjs';
+import {initializeStore as initializeTracking,TRACKING_APP} from '../tracking.store.mjs';
 import {reportCsv} from '../public/reports.js';
 
 test('Trackeo: asignaciones directas, privacidad completa y revocación en todas las consultas',async t=>{

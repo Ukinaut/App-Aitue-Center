@@ -1,5 +1,5 @@
 import { satelliteService, SATELLITE_APP, categories } from './satellite.mjs';
-import { TRACKING_APP } from './tracking.mjs';
+import {TRACKING_APP} from './tracking.store.mjs';
 import { trackingScope, trackingIdentity } from './tracking-access.mjs';
 import { mapAreaCopies } from './public/satellite-geometry.js';
 
