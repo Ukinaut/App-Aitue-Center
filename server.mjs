@@ -256,7 +256,7 @@ const server = http.createServer(async (req, res) => {
     if(url.pathname.startsWith('/api/gb/telespazio/'))return handleTelespazio({db,actor,url,method:req.method,send,connection:telespazioConnection});
     if (url.pathname.startsWith('/api/gb/innova/')) return handleInnova({db,actor,url,method:req.method,send,fail,connection:innovaConnection});
     if (url.pathname.startsWith('/api/tracking/')) return await handleTracking({db,actor,users,url,method:req.method,b,send,fail,transaction,log,receiver:trackingReceiver,service:wialonClient,sync:trackingWorker,currentActor:()=>db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(digest(rawToken),Date.now())?all().find(u=>u.id===actor.id&&u.active):null});
-    if (url.pathname.startsWith('/api/industry/')) return handleIndustry({store:industryStore,actor,url,method:req.method,send,fail,res});
+    if (url.pathname.startsWith('/api/industry/')) return await handleIndustry({store:industryStore,actor,url,method:req.method,send,fail,res});
     if (url.pathname.startsWith('/api/satellite/')) return await handleSatellite({actor,url,method:req.method,send,fail});
     if (url.pathname.startsWith('/api/gb/')) return handleGb({db,actor,users,url,method:req.method,b,send,fail,transaction,log});
     if (url.pathname === '/api/logout' && req.method === 'POST') { if (rawToken) db.prepare('DELETE FROM sessions WHERE token=?').run(digest(rawToken)); res.setHeader('Set-Cookie',cookie('',0)); return send(200,{ok:true}); }

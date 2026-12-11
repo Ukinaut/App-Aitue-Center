@@ -3,6 +3,7 @@ import { existsSync, readFileSync, createReadStream, statSync } from 'node:fs';
 import path from 'node:path';
 import polygonClipping from 'polygon-clipping';
 import { SATELLITE_APP } from './satellite.mjs';
+import { remoteSensingService } from './remote-sensing.mjs';
 
 export const sectors={oil:'Petrolera',mining:'Mineras',agriculture:'Agrícola',nuclear:'Nuclear',renewable:'Renovable'};
 export function mergeSectorZones(features){
@@ -37,10 +38,10 @@ export function industryFilter(params){
 }
 const INACTIVE_RE=/abandon|inactiv|parado|espera|reserva|sin produc/i;
 export const ENVIRONMENTAL_MATRIX=[
-  {id:'water',vector:'Acuíferos y Ríos',mechanism:'Migración de salmueras, crudo y metales pesados (Pb, Hg, As, Cd, Ba, Cr) y BTEX por corrosión del revestimiento o falla de cementación.',consequence:'Salinización de napas de agua dulce, pérdida de fuentes potables y afectación de humedales y cuencas.',indicator:'Turbidez hídrica, anomalías espectrales en agua e iridiscencias (Radar SAR) + proximidad a cuerpos de agua.',phase:'Activo (Fase 1: cruce hídrico cartográfico) · SAR en Fase 2'},
-  {id:'atmosphere',vector:'Atmósfera',mechanism:'Fugas continuas a través de válvulas deterioradas, cabezales envejecidos o tapones de cemento fisurados.',consequence:'Emisión crónica de metano (CH₄, >80× potencial de calentamiento que CO₂ a 20 años), H₂S y compuestos orgánicos volátiles.',indicator:'Plumas de metano por espectrometría e infrarrojo de onda corta (SWIR / Sentinel-5P / Carbon Mapper).',phase:'Preparado (Fase 2: integración de sensores SWIR / CH₄)'},
-  {id:'soil',vector:'Suelo y Flora',mechanism:'Afloramiento superficial de hidrocarburos, piletas de lodos antiguas e infiltración de aguas de formación salinas en zona radicular.',consequence:'Esterilización química del suelo, estrés hídrico/osmótico, pérdida de flora nativa y bioacumulación en fauna.',indicator:'Estrés vegetal temprano (índices NDVI / NDWI), anomalías térmicas y recortes satelitales multitemporales.',phase:'Activo (Fase 1: imágenes satelitales base) · NDVI/NDWI en Fase 2'},
-  {id:'terrain',vector:'Subsuelo / Terreno',mechanism:'Despresurización y lavado de estratos geológicos someros alrededor de anulares mal cementados.',consequence:'Subsidencia localizada, colapso superficial alrededor del cabezal y riesgo sobre ductos cercanos.',indicator:'Deformación milimétrica del suelo mediante interferometría radar (InSAR / Sentinel-1).',phase:'Preparado (Fase 2: integración InSAR dedicada)'}
+  {id:'water',vector:'Acuíferos y Ríos',mechanism:'Migración de salmueras, crudo y metales pesados (Pb, Hg, As, Cd, Ba, Cr) y BTEX por corrosión del revestimiento o falla de cementación.',consequence:'Salinización de napas de agua dulce, pérdida de fuentes potables y afectación de humedales y cuencas.',indicator:'Turbidez hídrica, anomalías espectrales en agua (NDWI Sentinel-2) e iridiscencias (Radar SAR) + proximidad a cuerpos de agua.',phase:'Activo (Fase 1 + 2B: cruce hídrico + NDWI Sentinel-2 en vivo)'},
+  {id:'atmosphere',vector:'Atmósfera',mechanism:'Fugas continuas a través de válvulas deterioradas, cabezales envejecidos o tapones de cemento fisurados.',consequence:'Emisión crónica de metano (CH₄, >80× potencial de calentamiento que CO₂ a 20 años), H₂S y compuestos orgánicos volátiles.',indicator:'Plumas de metano por espectrometría e infrarrojo de onda corta (NASA EMIT SWIR / Carbon Mapper / Sentinel-5P).',phase:'Activo (Fase 2B: capa NASA EMIT CH₄ en vivo)'},
+  {id:'soil',vector:'Suelo y Flora',mechanism:'Afloramiento superficial de hidrocarburos, piletas de lodos antiguas e infiltración de aguas de formación salinas en zona radicular.',consequence:'Esterilización química del suelo, estrés hídrico/osmótico, pérdida de flora nativa y bioacumulación en fauna.',indicator:'Estrés vegetal temprano (índices NDVI / NDWI 10 m Sentinel-2) y comparativa multitemporal pre/post remediación.',phase:'Activo (Fase 2B: mapas y series NDVI/NDWI Sentinel-2 en vivo)'},
+  {id:'terrain',vector:'Subsuelo / Terreno',mechanism:'Despresurización y lavado de estratos geológicos someros alrededor de anulares mal cementados.',consequence:'Subsidencia localizada, colapso superficial alrededor del cabezal y riesgo sobre ductos cercanos.',indicator:'Deformación milimétrica del suelo mediante interferometría radar (InSAR / Sentinel-1 vía ASF HyP3).',phase:'Preparado (Fase 2C: integración ASF HyP3 InSAR)'}
 ];
 export function createIndustryStore({dataDir}){
   let cache;
@@ -193,7 +194,7 @@ export function createIndustryStore({dataDir}){
   function original(kind){const d=requireData(),file=d.manifest.files.find(f=>f.kind===kind);return file?{path:path.join(d.root,kind==='database'?'source.sqlite':'original-map.html'),name:file.name}:null;}
   return {catalog,summary,wells,map,zones,detail,sources,layer,image,original,report,liabilities,close(){cache?.index.close();cache?.source.close();cache=null;}};
 }
-export function handleIndustry({store,actor,url,method,send,fail,res}){
+export function handleIndustry({store,actor,url,method,send,fail,res,remote=remoteSensingService}){
   if(actor.role!=='superadmin'&&!actor.apps.includes(SATELLITE_APP))fail(403,'No tenés acceso a los paneles sectoriales de Reporte satelital.');
   if(method!=='GET')fail(405,'Los paneles sectoriales permiten consultar los datos aportados.');
   const route=url.pathname.slice('/api/industry/'.length),canDownloadOriginal=['superadmin','admin'].includes(actor.role);
@@ -204,6 +205,10 @@ export function handleIndustry({store,actor,url,method,send,fail,res}){
   if(sector!=='oil')fail(404,'Todavía no hay datos cargados para este sector.');
   if(action==='report'&&parts.length===3)return send(200,store.report(url.searchParams));
   if(action==='liabilities'&&parts.length===3)return send(200,store.liabilities(url.searchParams));
+  if(action==='methane'&&parts.length===3){
+    const scope=url.searchParams.get('scope')||'argentina';
+    return remote.searchMethanePlumes(scope).then(data=>send(200,data));
+  }
   if(action==='wells'&&!id)return send(200,store.wells(url.searchParams));
   if(action==='map'&&parts.length===3)return send(200,store.map(url.searchParams));
   if(action==='zones'&&parts.length===3)return send(200,store.zones(url.searchParams));
@@ -212,6 +217,15 @@ export function handleIndustry({store,actor,url,method,send,fail,res}){
   if(action==='wells'&&id){
     if(id.length>80)fail(400,'Identificador inválido.');
     if(last==='image'&&parts.length===5){const image=store.image(id);if(!image)fail(404,'El pozo no tiene una referencia satelital disponible.');res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'private, no-store'});return res.end(image);}
+    if(last==='remote'&&parts.length===5){
+      const detail=store.detail(id);if(!detail)fail(404,'Pozo no encontrado.');
+      return remote.analyzeWellOptical({wellId:detail.record.id,lat:detail.record.lat,lon:detail.record.lon}).then(data=>send(200,data));
+    }
+    if(last==='remote-image'&&parts.length===5){
+      const detail=store.detail(id);if(!detail)fail(404,'Pozo no encontrado.');
+      const itemId=url.searchParams.get('item')||'',mode=url.searchParams.get('mode')||'rgb';
+      return remote.fetchWellOpticalImage({lat:detail.record.lat,lon:detail.record.lon,itemId,mode}).then(buf=>{res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'private, max-age=3600'});return res.end(buf);});
+    }
     if(parts.length===4){const detail=store.detail(id);if(!detail)fail(404,'Pozo no encontrado.');return send(200,detail);}
   }
   if(action==='files'&&parts.length===4){
