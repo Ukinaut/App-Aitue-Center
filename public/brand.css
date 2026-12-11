@@ -143,3 +143,13 @@ html.is-embedded .main {
   max-width: 100%;
   padding: 16px 20px 28px;
 }
+
+/* Gestión de usuarios mejorada */
+.page-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.app-chips { display: flex; flex-wrap: wrap; gap: 4px; max-width: 280px; white-space: normal; }
+.app-chip { display: inline-block; font-size: 10px; font-weight: 600; padding: 3px 7px; border-radius: 999px; background: #edf5ff; color: #2368ad; border: 1px solid #d4e4f7; }
+.btn.danger { background: #fff0ec; color: #a63d32; border-color: #f0c4b8; }
+.btn.danger:hover:not(:disabled) { background: #a63d32; color: #fff; border-color: #a63d32; }
+.dialog-actions-split { justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.dialog-actions-right { display: flex; gap: 12px; margin-left: auto; }

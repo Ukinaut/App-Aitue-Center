@@ -113,7 +113,7 @@ const server = http.createServer(async (req, res) => {
       const asset = assets[url.pathname]; if (!asset) fail(404, 'No encontrado.');
       res.writeHead(200, { 'Content-Type': `${asset[1]}; charset=utf-8`, 'Cache-Control': 'no-cache' }); res.end(req.method === 'HEAD' ? undefined : readFileSync(path.join(root,'public',asset[0]))); return;
     }
-    if (!['GET','POST','PATCH'].includes(req.method)) fail(405, 'Método no permitido.');
+    if (!['GET','POST','PATCH','DELETE'].includes(req.method)) fail(405, 'Método no permitido.');
     const cameraEventRoute=url.pathname.match(/^\/api\/video-events\/([a-z0-9-]+)\/motion$/i);
     if(cameraEventRoute){
       if(req.method!=='POST')fail(405,'Solo se aceptan eventos por POST.');
@@ -161,6 +161,62 @@ const server = http.createServer(async (req, res) => {
       }
       res.writeHead(302, { Location: safeNext, 'Cache-Control': 'no-store' });
       return res.end();
+    }
+    if (url.pathname === '/api/internal/gb-summary' && req.method === 'GET') {
+      const secret = (process.env.SYNFA_SSO_SECRET || '').trim();
+      const supplied = String(req.headers['x-synfa-sso-secret'] || '').trim();
+      if (!secret || !supplied) fail(401, 'No autorizado.');
+      const a = Buffer.from(supplied), bSec = Buffer.from(secret);
+      if (a.length !== bSec.length || !timingSafeEqual(a, bSec)) fail(401, 'No autorizado.');
+
+      const rawQ = (url.searchParams.get('q') || '').trim().toLowerCase();
+      const kitList = (url.searchParams.get('kits') || '').split(',').map((k) => k.trim().toLowerCase()).filter(Boolean);
+      const qTokens = rawQ.split(/\s+/).filter((t) => t.length >= 4 && !['s.a.', 's.r.l.', 'srl', 'sociedad', 'anonima', 'nacional'].includes(t));
+
+      const allDevices = db.prepare(`
+        SELECT d.id, d.kit, d.name, d.internal_number, d.provider, d.active,
+               d.allocated, d.satellite_allocated, d.sim_allocated,
+               COALESCE((SELECT SUM(u.amount) FROM gb_usage u WHERE u.device_id = d.id), 0) AS raw_used,
+               COALESCE((SELECT SUM(c.delta) FROM gb_corrections c JOIN gb_usage u2 ON u2.id = c.usage_id WHERE u2.device_id = d.id), 0) AS raw_corr
+        FROM gb_devices d
+        WHERE d.active = 1
+      `).all();
+
+      const matched = allDevices.filter((d) => {
+        const kitL = String(d.kit || '').toLowerCase();
+        const intL = String(d.internal_number || '').toLowerCase();
+        const nameL = String(d.name || '').toLowerCase();
+        if (kitList.length > 0 && kitList.some((k) => k === kitL || k === intL || (k.length >= 5 && (kitL.includes(k) || nameL.includes(k))))) {
+          return true;
+        }
+        if (qTokens.length > 0 && qTokens.some((tok) => nameL.includes(tok) || kitL.includes(tok))) {
+          return true;
+        }
+        return false;
+      }).slice(0, 20);
+
+      const devices = matched.map((d) => {
+        const allocRaw = (Number(d.satellite_allocated || 0) + Number(d.sim_allocated || 0)) || Number(d.allocated || 0);
+        const usedRaw = Math.max(0, Number(d.raw_used || 0) + Number(d.raw_corr || 0));
+        const assignedGb = Math.round((allocRaw / 1000) * 100) / 100;
+        const consumedGb = Math.round((usedRaw / 1000) * 100) / 100;
+        const balanceGb = Math.max(0, Math.round((assignedGb - consumedGb) * 100) / 100);
+        const usagePct = assignedGb > 0 ? Math.min(100, Math.round((consumedGb / assignedGb) * 100)) : 0;
+        return {
+          id: d.id,
+          kit: d.kit,
+          internalNumber: d.internal_number || null,
+          name: d.name,
+          provider: d.provider || 'manual',
+          assignedGb,
+          consumedGb,
+          balanceGb,
+          usagePct,
+          alert80: usagePct >= 80,
+        };
+      });
+
+      return send(200, { ok: true, count: devices.length, devices });
     }
     if (url.pathname === '/api/status' && req.method === 'GET') return send(200, { needsSetup: users.length === 0, user: actor || null });
     if (url.pathname === '/api/setup' && req.method === 'POST') {
@@ -222,27 +278,80 @@ const server = http.createServer(async (req, res) => {
       transaction(() => { db.prepare('INSERT INTO users VALUES (?,?,?,?,?,?,?,1,?)').run(id,b.name.trim(),b.email.trim().toLowerCase(),hashPassword(b.password),b.role,b.role === 'superadmin' ? null : actor.id,Number(grant.can_create),new Date().toISOString()); for (const app of new Set(b.apps)) db.prepare('INSERT INTO grants VALUES (?,?)').run(id,app); log(actor,'Creó un usuario',b.name.trim()); });
       return send(201,{ok:true});
     }
+    if (url.pathname === '/api/account/password' && req.method === 'POST') {
+      if (!limit(`pwd:${actor.id}`, 10, 15 * 60000)) fail(429, 'Demasiados intentos. Esperá 15 minutos.');
+      const cur = typeof b.currentPassword === 'string' ? b.currentPassword.slice(0, 129) : '';
+      const nextPwd = typeof b.newPassword === 'string' ? b.newPassword : '';
+      const row = db.prepare('SELECT password FROM users WHERE id=?').get(actor.id);
+      if (!row || !verifyPassword(cur, row.password)) fail(401, 'La contraseña actual es incorrecta.');
+      if (nextPwd.length < 8 || nextPwd.length > 128) fail(400, 'La nueva contraseña debe tener entre 8 y 128 caracteres.');
+      const currentTokenHash = rawToken ? digest(rawToken) : '';
+      transaction(() => {
+        db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(nextPwd), actor.id);
+        db.prepare('DELETE FROM sessions WHERE user_id=? AND token!=?').run(actor.id, currentTokenHash);
+        log(actor, 'Cambió su contraseña', actor.name);
+      });
+      return send(200, { ok: true });
+    }
     if (/^\/api\/users\/[^/]+$/.test(url.pathname) && req.method === 'PATCH') {
       const target = users.find(u => u.id === url.pathname.split('/').at(-1));
       if (!target || !canManage(actor,target,users)) fail(403,'No podés administrar este usuario.');
       if (b.active !== undefined && typeof b.active !== 'boolean') fail(400,'Estado inválido.');
-      const grant = {role:target.role, apps:b.apps ?? target.apps, can_create:target.role === 'superadmin' ? true : b.can_create ?? target.can_create};
+      const nextName = b.name !== undefined ? (typeof b.name === 'string' ? b.name.trim() : '') : target.name;
+      if (!nextName || nextName.length > 100) fail(400,'Ingresá un nombre de hasta 100 caracteres.');
+      const nextEmail = b.email !== undefined ? (typeof b.email === 'string' ? b.email.trim().toLowerCase() : '') : target.email;
+      if (!nextEmail || nextEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) fail(400,'Ingresá un correo válido.');
+      if (nextEmail !== target.email && users.some(u => u.id !== target.id && u.email === nextEmail)) fail(409,'Ese correo ya está registrado.');
+      const nextRole = b.role !== undefined ? b.role : target.role;
+      if (nextRole !== target.role && actor.role !== 'superadmin' && roles.indexOf(nextRole) <= roles.indexOf(actor.role)) fail(403,'Solo podés asignar roles inferiores al tuyo.');
+      const nextCanCreate = nextRole === 'superadmin' ? true : nextRole === 'usuario' ? (b.can_create === true ? true : false) : (b.can_create ?? target.can_create);
+      const grant = {role:nextRole, apps:b.apps ?? target.apps, can_create:nextCanCreate};
       if (typeof grant.can_create !== 'boolean') fail(400,'Permiso inválido.');
       const error = validateGrant(actor,grant,false); if (error) fail(403,error);
+      const resetPwd = typeof b.password === 'string' && b.password.length > 0 ? b.password : null;
+      if (resetPwd !== null && (resetPwd.length < 8 || resetPwd.length > 128)) fail(400,'La nueva contraseña debe tener entre 8 y 128 caracteres.');
       if (b.active === true) {
         let parent = users.find(u => u.id === target.parent_id);
         while (parent) { if (!parent.active) fail(400,'Reactivá primero la cuenta superior de esta rama.'); parent = users.find(u => u.id === parent.parent_id); }
       }
       if (grant.apps.some(id => !db.prepare('SELECT id FROM apps WHERE id=?').get(id))) fail(400,'Una aplicación no existe.');
+      const nextParentId = nextRole === 'superadmin' ? null : target.parent_id;
       transaction(() => {
-        db.prepare('UPDATE users SET active=?,can_create=? WHERE id=?').run(Number(b.active ?? target.active),Number(grant.can_create),target.id);
+        if (resetPwd !== null) {
+          db.prepare('UPDATE users SET name=?,email=?,role=?,parent_id=?,active=?,can_create=?,password=? WHERE id=?').run(nextName,nextEmail,nextRole,nextParentId,Number(b.active ?? target.active),Number(grant.can_create),hashPassword(resetPwd),target.id);
+        } else {
+          db.prepare('UPDATE users SET name=?,email=?,role=?,parent_id=?,active=?,can_create=? WHERE id=?').run(nextName,nextEmail,nextRole,nextParentId,Number(b.active ?? target.active),Number(grant.can_create),target.id);
+        }
         db.prepare('DELETE FROM grants WHERE user_id=?').run(target.id);
         for (const app of new Set(grant.apps)) db.prepare('INSERT INTO grants VALUES (?,?)').run(target.id,app);
         // Revocar permisos de una rama nunca deja permisos huérfanos en sus descendientes.
         const cascade = (parentId, allowedApps, disable) => { for (const child of users.filter(u => u.parent_id === parentId)) { const apps = child.apps.filter(id => allowedApps.includes(id)); for (const id of child.apps.filter(id => !apps.includes(id))) db.prepare('DELETE FROM grants WHERE user_id=? AND app_id=?').run(child.id,id); if (disable) db.prepare('UPDATE users SET active=0 WHERE id=?').run(child.id); if (!grant.can_create) db.prepare('UPDATE users SET can_create=0 WHERE id=?').run(child.id); db.prepare('DELETE FROM sessions WHERE user_id=?').run(child.id); cascade(child.id,apps,disable); } };
-        const inheritedApps = target.role === 'superadmin' ? db.prepare('SELECT id FROM apps').all().map(app => app.id) : grant.apps;
-        cascade(target.id,inheritedApps,b.active === false); db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id); log(actor,'Actualizó permisos y estado',target.name);
+        const inheritedApps = nextRole === 'superadmin' ? db.prepare('SELECT id FROM apps').all().map(app => app.id) : grant.apps;
+        cascade(target.id,inheritedApps,b.active === false); db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
+        log(actor, resetPwd !== null ? 'Actualizó usuario y restableció contraseña' : 'Actualizó permisos y estado', nextName);
       });
+      return send(200,{ok:true});
+    }
+    if (/^\/api\/users\/[^/]+$/.test(url.pathname) && req.method === 'DELETE') {
+      if (actor.role !== 'superadmin') fail(403,'Solo el superadministrador puede eliminar usuarios.');
+      const target = users.find(u => u.id === url.pathname.split('/').at(-1));
+      if (!target || target.id === actor.id) fail(403,'No podés eliminar este usuario.');
+      if (users.some(u => u.parent_id === target.id)) fail(409,'Este usuario tiene subusuarios a cargo. Reasigná o eliminá sus subusuarios primero, o desactivá la cuenta.');
+      try {
+        transaction(() => {
+          db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
+          db.prepare('DELETE FROM grants WHERE user_id=?').run(target.id);
+          db.prepare('DELETE FROM tracking_unit_access WHERE user_id=?').run(target.id);
+          db.prepare('UPDATE gb_devices SET controller_id=NULL WHERE controller_id=?').run(target.id);
+          db.prepare('DELETE FROM users WHERE id=?').run(target.id);
+          log(actor, 'Eliminó un usuario', `${target.name} (${target.email})`);
+        });
+      } catch (err) {
+        if (/FOREIGN KEY/i.test(String(err?.message || ''))) {
+          fail(409,'Este usuario tiene registros históricos asociados (equipos, consumos o alertas). Desactivalo en lugar de eliminarlo para conservar la trazabilidad.');
+        }
+        throw err;
+      }
       return send(200,{ok:true});
     }
     if (url.pathname === '/api/apps' && req.method === 'POST') {
