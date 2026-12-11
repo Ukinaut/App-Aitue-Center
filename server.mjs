@@ -74,7 +74,7 @@ const server = http.createServer(async (req, res) => {
   if (embedOrigins.length === 0) res.setHeader('X-Frame-Options','DENY');
   res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');
   const frameAncestors = embedOrigins.length > 0 ? `'self' ${embedOrigins.join(' ')}` : "'none'";
-  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://gibs.earthdata.nasa.gov; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
+  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://gibs.earthdata.nasa.gov https://server.arcgisonline.com; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
   const url = new URL(req.url, 'http://localhost');
   if(url.pathname==='/'&&url.searchParams.get('app')==='trackeo-video')res.setHeader('Content-Security-Policy',res.getHeader('Content-Security-Policy')+"; media-src 'self' blob: https: http:; connect-src 'self' https: http:; worker-src 'self' blob:");
   const secure = process.env.COOKIE_SECURE === 'true';

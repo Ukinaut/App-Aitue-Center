@@ -76,3 +76,38 @@ test('Importación sectorial: respaldo consistente, índice reproducible y fuent
   const a=await importChubut({sourceDir,dataDir}),b=await importChubut({sourceDir,dataDir});assert.equal(a.stats.wells,1);assert.equal(a.stats.images,1);assert.deepEqual(a,b);assert.ok(readFileSync(path.join(sourceDir,'sample.db')).equals(bytes));
   const imported=createIndustryStore({dataDir});try{assert.equal(imported.summary('oil','AR',new URLSearchParams()).totals.wells,1);assert.equal(imported.wells(new URLSearchParams()).rows[0].company,'Empresa DDJJ');assert.equal(imported.original('map').name,'sample.html');}finally{imported.close();}
 });
+test('Pasivos ambientales: priorización hídrica/urbana, matriz de 4 vectores y validación de filtros',t=>{
+  const root=mkdtempSync(path.join(tmpdir(),'aitue-liab-test-')),directory='argentina-petrolera-chubut-abcdef0123456789',dest=path.join(root,'industries',directory);mkdirSync(dest,{recursive:true});
+  const source=new DatabaseSync(path.join(dest,'source.sqlite'));
+  source.exec(`CREATE TABLE relaciones_territoriales_chubut(id_pozo TEXT,cuenca_hidrica_provincial TEXT,cuerpo_agua_nombre TEXT,dist_cuerpo_agua_m REAL,urbana_nombre TEXT,dist_urbana_m REAL,localidad_nombre TEXT,dist_localidad_m REAL);
+  INSERT INTO relaciones_territoriales_chubut VALUES ('1','Costeras','Laguna Sur',220.4,'Comodoro',180.2,'Comodoro',180.2),('2','Senguer','Río Senguer',850.0,'Sarmiento',2400.0,'Sarmiento',2400.0),('3','Costeras',NULL,4500.0,NULL,6000.0,NULL,6000.0);
+  CREATE TABLE seguimiento_inactivos(id_pozo TEXT,prioridad_revision TEXT,estado_relevamiento_campo TEXT,danio_ambiental_documentado TEXT,causa_judicial_documentada TEXT);
+  INSERT INTO seguimiento_inactivos VALUES ('1','1 - revisar primero','Pendiente',NULL,NULL),('2','2 - revisión general','Pendiente',NULL,NULL);`);
+  source.close();
+  const index=new DatabaseSync(path.join(dest,'index.sqlite'));
+  index.exec('CREATE TABLE wells(id TEXT PRIMARY KEY,name TEXT,lat REAL,lon REAL,province TEXT,basin TEXT,area TEXT,field TEXT,company TEXT,state TEXT,period TEXT,well_type TEXT,resource TEXT,formation TEXT,followup INTEGER,priority TEXT,has_image INTEGER,has_fracture INTEGER)');
+  const ins=index.prepare('INSERT INTO wells VALUES ('+Array(18).fill('?').join(',')+')');
+  ins.run('1','Pozo Critico',-45.8,-67.5,'Chubut','Golfo San Jorge','Área A','Yac A','YPF','Abandonado','2026-08','Petrolífero','Petróleo','Form',1,'1 - revisar primero',1,0);
+  ins.run('2','Pozo Medio',-45.7,-68.1,'Chubut','Golfo San Jorge','Área B','Yac B','PAE','Parado Transitoriamente','2026-08','Petrolífero','Petróleo','Form',1,'2 - revisión general',0,0);
+  ins.run('3','Pozo Activo',-45.6,-67.8,'Chubut','Golfo San Jorge','Área C','Yac C','YPF','Extracción Efectiva','2026-08','Petrolífero','Petróleo','Form',0,null,0,0);
+  index.close();
+  writeFileSync(path.join(dest,'manifest.json'),JSON.stringify({version:1,stats:{wells:3,west:-69,east:-67,south:-46,north:-44},prepared_at:'2026-10-07',files:[]}));
+  writeFileSync(path.join(root,'industries','catalog.json'),JSON.stringify({directory}));
+  const store=createIndustryStore({dataDir:root});
+  t.after(()=>{store.close();if(path.dirname(root)===tmpdir()&&path.basename(root).startsWith('aitue-liab-test-'))rmSync(root,{recursive:true,force:true});});
+  const res=store.liabilities(new URLSearchParams({radius:'1000',focus:'all'}));
+  assert.equal(res.kpis.inactive_total,2);
+  assert.equal(res.kpis.priority_1,1);
+  assert.equal(res.kpis.near_water_500,1);
+  assert.equal(res.kpis.near_water_1000,2);
+  assert.equal(res.kpis.near_urban_1000,1);
+  assert.equal(res.rows.length,2);
+  assert.equal(res.rows[0].id,'1');
+  assert.equal(res.rows[0].exposure,'alta');
+  assert.equal(res.rows[1].exposure,'media');
+  assert.equal(res.matrix.length,4);
+  const onlyWater500=store.liabilities(new URLSearchParams({radius:'500',focus:'water'}));
+  assert.equal(onlyWater500.total,1);
+  assert.equal(onlyWater500.rows[0].id,'1');
+  assert.throws(()=>store.liabilities(new URLSearchParams({focus:'invalid'})),e=>e.status===400);
+});

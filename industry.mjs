@@ -35,6 +35,13 @@ export function industryFilter(params){
   const followup=params.get('followup')||'';if(followup&&!['yes','no'].includes(followup))invalid('Filtro de seguimiento inválido.');if(followup){terms.push('followup=?');values.push(followup==='yes'?1:0);}
   return {where:terms.length?'WHERE '+terms.join(' AND '):'',values};
 }
+const INACTIVE_RE=/abandon|inactiv|parado|espera|reserva|sin produc/i;
+export const ENVIRONMENTAL_MATRIX=[
+  {id:'water',vector:'Acuíferos y Ríos',mechanism:'Migración de salmueras, crudo y metales pesados (Pb, Hg, As, Cd, Ba, Cr) y BTEX por corrosión del revestimiento o falla de cementación.',consequence:'Salinización de napas de agua dulce, pérdida de fuentes potables y afectación de humedales y cuencas.',indicator:'Turbidez hídrica, anomalías espectrales en agua e iridiscencias (Radar SAR) + proximidad a cuerpos de agua.',phase:'Activo (Fase 1: cruce hídrico cartográfico) · SAR en Fase 2'},
+  {id:'atmosphere',vector:'Atmósfera',mechanism:'Fugas continuas a través de válvulas deterioradas, cabezales envejecidos o tapones de cemento fisurados.',consequence:'Emisión crónica de metano (CH₄, >80× potencial de calentamiento que CO₂ a 20 años), H₂S y compuestos orgánicos volátiles.',indicator:'Plumas de metano por espectrometría e infrarrojo de onda corta (SWIR / Sentinel-5P / Carbon Mapper).',phase:'Preparado (Fase 2: integración de sensores SWIR / CH₄)'},
+  {id:'soil',vector:'Suelo y Flora',mechanism:'Afloramiento superficial de hidrocarburos, piletas de lodos antiguas e infiltración de aguas de formación salinas en zona radicular.',consequence:'Esterilización química del suelo, estrés hídrico/osmótico, pérdida de flora nativa y bioacumulación en fauna.',indicator:'Estrés vegetal temprano (índices NDVI / NDWI), anomalías térmicas y recortes satelitales multitemporales.',phase:'Activo (Fase 1: imágenes satelitales base) · NDVI/NDWI en Fase 2'},
+  {id:'terrain',vector:'Subsuelo / Terreno',mechanism:'Despresurización y lavado de estratos geológicos someros alrededor de anulares mal cementados.',consequence:'Subsidencia localizada, colapso superficial alrededor del cabezal y riesgo sobre ductos cercanos.',indicator:'Deformación milimétrica del suelo mediante interferometría radar (InSAR / Sentinel-1).',phase:'Preparado (Fase 2: integración InSAR dedicada)'}
+];
 export function createIndustryStore({dataDir}){
   let cache;
   function dataset(){
@@ -45,7 +52,89 @@ export function createIndustryStore({dataDir}){
     const root=path.join(dataDir,'industries',directory),manifest=JSON.parse(readFileSync(path.join(root,'manifest.json'),'utf8'));
     const index=new DatabaseSync(path.join(root,'index.sqlite'),{readOnly:true}),source=new DatabaseSync(path.join(root,'source.sqlite'),{readOnly:true});
     index.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');source.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
-    cache={directory,root,manifest,index,source};return cache;
+    cache={directory,root,manifest,index,source,territoryMap:null,followupMap:null};return cache;
+  }
+  function loadTerritoryLookup(d){
+    if(d.territoryMap&&d.followupMap)return {territoryMap:d.territoryMap,followupMap:d.followupMap};
+    const territoryMap=new Map(),followupMap=new Map();
+    try{
+      for(const r of all(d.source,'SELECT * FROM relaciones_territoriales_chubut')){
+        territoryMap.set(String(r.id_pozo),r);
+      }
+    }catch{}
+    try{
+      for(const r of all(d.source,'SELECT * FROM seguimiento_inactivos')){
+        followupMap.set(String(r.id_pozo),r);
+      }
+    }catch{}
+    d.territoryMap=territoryMap;d.followupMap=followupMap;
+    return {territoryMap,followupMap};
+  }
+  function liabilities(params){
+    const d=requireData(),{where,values}=industryFilter(params);
+    const radiusParam=params.get('radius')||'1000';
+    const radius=radiusParam==='all'?null:integer(radiusParam,1000,100,50000);
+    const focus=params.get('focus')||'all';
+    if(!['all','water','urban','priority1','inactive'].includes(focus))invalid('Enfoque de auditoría inválido.');
+    const page=integer(params.get('page'),1,1,1000000),limit=integer(params.get('limit'),30,1,100);
+    const {territoryMap,followupMap}=loadTerritoryLookup(d);
+    const wellsRows=all(d.index,`SELECT id,name,lat,lon,company,basin,area,field,state,period,followup,priority,has_image,has_fracture FROM wells ${where}`,...values);
+    let inactiveTotal=0,priority1Count=0,nearWater500=0,nearWater1000=0,nearUrban1000=0,withSatRef=0;
+    const basinStats=new Map();
+    const ranked=[];
+    for(const w of wellsRows){
+      const id=String(w.id);
+      const t=territoryMap.get(id)||null;
+      const f=followupMap.get(id)||null;
+      const isInactive=Boolean(w.followup)||INACTIVE_RE.test(w.state||'');
+      if(!isInactive)continue;
+      inactiveTotal++;
+      const prioText=f?.prioridad_revision||w.priority||'';
+      const isPrio1=/^1\b/i.test(prioText);
+      if(isPrio1)priority1Count++;
+      if(w.has_image)withSatRef++;
+      const distWater=Number.isFinite(Number(t?.dist_cuerpo_agua_m))&&t?.dist_cuerpo_agua_m!==null?Math.round(Number(t.dist_cuerpo_agua_m)):null;
+      const distUrban=Number.isFinite(Number(t?.dist_urbana_m))&&t?.dist_urbana_m!==null?Math.round(Number(t.dist_urbana_m)):null;
+      const distLocality=Number.isFinite(Number(t?.dist_localidad_m))&&t?.dist_localidad_m!==null?Math.round(Number(t.dist_localidad_m)):null;
+      if(distWater!==null&&distWater<=500)nearWater500++;
+      if(distWater!==null&&distWater<=1000)nearWater1000++;
+      if(distUrban!==null&&distUrban<=1000)nearUrban1000++;
+      const waterBasin=(t?.cuenca_hidrica_provincial||'Sin cuenca asignada').trim()||'Sin cuenca asignada';
+      const bStat=basinStats.get(waterBasin)||{basin:waterBasin,inactive:0,priority1:0,near_water_1000:0,near_urban_1000:0};
+      bStat.inactive++;
+      if(isPrio1)bStat.priority1++;
+      if(distWater!==null&&distWater<=1000)bStat.near_water_1000++;
+      if(distUrban!==null&&distUrban<=1000)bStat.near_urban_1000++;
+      basinStats.set(waterBasin,bStat);
+      const minDist=Math.min(distWater??Infinity,distUrban??Infinity);
+      if(focus==='priority1'&&!isPrio1)continue;
+      if(focus==='water'&&(distWater===null||(radius!==null&&distWater>radius)))continue;
+      if(focus==='urban'&&(distUrban===null||(radius!==null&&distUrban>radius)))continue;
+      if(focus==='all'&&radius!==null&&!( (distWater!==null&&distWater<=radius) || (distUrban!==null&&distUrban<=radius) ))continue;
+      const exposure=(distWater!==null&&distWater<=500)||(distUrban!==null&&distUrban<=300)||(isPrio1&&minDist<=750)?'alta':minDist<=1000||isPrio1?'media':'base';
+      ranked.push({
+        id:w.id,name:w.name,lat:w.lat,lon:w.lon,company:w.company||'Sin informar',area:w.area||'Sin informar',basin:w.basin||'Sin informar',state:w.state||'Sin informar',period:w.period||null,
+        followup:!!w.followup,has_image:!!w.has_image,has_fracture:!!w.has_fracture,
+        priority:prioText||'Sin prioridad asignada',is_priority1:isPrio1,
+        field_survey:f?.estado_relevamiento_campo||null,documented_damage:f?.danio_ambiental_documentado||null,legal_case:f?.causa_judicial_documentada||null,
+        water_basin:waterBasin,water_body:t?.cuerpo_agua_nombre||null,dist_water_m:distWater,
+        urban_name:t?.urbana_nombre||null,dist_urban_m:distUrban,locality_name:t?.localidad_nombre||null,dist_locality_m:distLocality,
+        exposure,score:(exposure==='alta'?0:exposure==='media'?1:2)*1e7+(isPrio1?0:1e6)+Math.min(minDist,999999)
+      });
+    }
+    ranked.sort((a,b)=>a.score-b.score||String(a.name).localeCompare(String(b.name)));
+    const total=ranked.length,rows=ranked.slice((page-1)*limit,page*limit).map(({score,...rest})=>rest);
+    const basins=[...basinStats.values()].sort((a,b)=>b.near_water_1000-a.near_water_1000||b.inactive-a.inactive).slice(0,12);
+    return {
+      generated_at:new Date().toISOString(),
+      prepared_at:d.manifest.prepared_at,
+      radius,focus,page,limit,total,
+      kpis:{total_wells_scope:wellsRows.length,inactive_total:inactiveTotal,priority_1:priority1Count,near_water_500:nearWater500,near_water_1000:nearWater1000,near_urban_1000:nearUrban1000,with_satellite_ref:withSatRef},
+      basins,
+      rows,
+      matrix:ENVIRONMENTAL_MATRIX,
+      scope_note:'Priorización cartográfica y documental basada en el inventario aportado y distancias a capas hídricas/urbanas. Orienta inspecciones y teledetección dirigida; no acredita daño ambiental ni sustituye verificaciones de campo.'
+    };
   }
   const all=(db,sql,...args)=>db.prepare(sql).all(...args),one=(db,sql,...args)=>db.prepare(sql).get(...args)||null;
   function catalog(){const d=dataset();return {countries:[{id:'AR',name:'Argentina'}],sectors:Object.entries(sectors).map(([id,name])=>({id,name,countries:[{id:'AR',name:'Argentina',available:id==='oil'&&!!d,provinces:id==='oil'&&d?['Chubut']:[]}]}))};}
@@ -102,7 +191,7 @@ export function createIndustryStore({dataDir}){
       table:{columns:[['area','Área'],['wells','Pozos'],['followup','Con seguimiento'],['images','Con imagen'],['fractured','Con fractura declarada']],rows:all(d.index,`SELECT COALESCE(NULLIF(area,''),'Sin informar') area,COUNT(*) wells,SUM(followup) followup,SUM(has_image) images,SUM(has_fracture) fractured FROM wells ${where} GROUP BY area ORDER BY wells DESC,area`,...values)}};
   }
   function original(kind){const d=requireData(),file=d.manifest.files.find(f=>f.kind===kind);return file?{path:path.join(d.root,kind==='database'?'source.sqlite':'original-map.html'),name:file.name}:null;}
-  return {catalog,summary,wells,map,zones,detail,sources,layer,image,original,report,close(){cache?.index.close();cache?.source.close();cache=null;}};
+  return {catalog,summary,wells,map,zones,detail,sources,layer,image,original,report,liabilities,close(){cache?.index.close();cache?.source.close();cache=null;}};
 }
 export function handleIndustry({store,actor,url,method,send,fail,res}){
   if(actor.role!=='superadmin'&&!actor.apps.includes(SATELLITE_APP))fail(403,'No tenés acceso a los paneles sectoriales de Reporte satelital.');
@@ -114,6 +203,7 @@ export function handleIndustry({store,actor,url,method,send,fail,res}){
   if(action==='summary'&&parts.length===3)return send(200,{...store.summary(sector,country,url.searchParams),canDownloadOriginal});
   if(sector!=='oil')fail(404,'Todavía no hay datos cargados para este sector.');
   if(action==='report'&&parts.length===3)return send(200,store.report(url.searchParams));
+  if(action==='liabilities'&&parts.length===3)return send(200,store.liabilities(url.searchParams));
   if(action==='wells'&&!id)return send(200,store.wells(url.searchParams));
   if(action==='map'&&parts.length===3)return send(200,store.map(url.searchParams));
   if(action==='zones'&&parts.length===3)return send(200,store.zones(url.searchParams));
