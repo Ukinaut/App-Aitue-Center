@@ -74,7 +74,7 @@ const server = http.createServer(async (req, res) => {
   if (embedOrigins.length === 0) res.setHeader('X-Frame-Options','DENY');
   res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');
   const frameAncestors = embedOrigins.length > 0 ? `'self' ${embedOrigins.join(' ')}` : "'none'";
-  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://gibs.earthdata.nasa.gov https://server.arcgisonline.com; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
+  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://gibs.earthdata.nasa.gov https://server.arcgisonline.com https://a.tile.opentopomap.org https://b.tile.opentopomap.org https://c.tile.opentopomap.org https://a.basemaps.cartocdn.com https://b.basemaps.cartocdn.com https://c.basemaps.cartocdn.com https://d.basemaps.cartocdn.com; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
   const url = new URL(req.url, 'http://localhost');
   if(url.pathname==='/'&&url.searchParams.get('app')==='trackeo-video')res.setHeader('Content-Security-Policy',res.getHeader('Content-Security-Policy')+"; media-src 'self' blob: https: http:; connect-src 'self' https: http:; worker-src 'self' blob:");
   const secure = process.env.COOKIE_SECURE === 'true';
@@ -257,7 +257,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/gb/innova/')) return handleInnova({db,actor,url,method:req.method,send,fail,connection:innovaConnection});
     if (url.pathname.startsWith('/api/tracking/')) return await handleTracking({db,actor,users,url,method:req.method,b,send,fail,transaction,log,receiver:trackingReceiver,service:wialonClient,sync:trackingWorker,currentActor:()=>db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(digest(rawToken),Date.now())?all().find(u=>u.id===actor.id&&u.active):null});
     if (url.pathname.startsWith('/api/industry/')) return await handleIndustry({store:industryStore,actor,url,method:req.method,send,fail,res});
-    if (url.pathname.startsWith('/api/satellite/')) return await handleSatellite({actor,url,method:req.method,send,fail});
+    if (url.pathname.startsWith('/api/satellite/')) return await handleSatellite({actor,url,method:req.method,send,fail,res});
     if (url.pathname.startsWith('/api/gb/')) return handleGb({db,actor,users,url,method:req.method,b,send,fail,transaction,log});
     if (url.pathname === '/api/logout' && req.method === 'POST') { if (rawToken) db.prepare('DELETE FROM sessions WHERE token=?').run(digest(rawToken)); res.setHeader('Set-Cookie',cookie('',0)); return send(200,{ok:true}); }
     if (url.pathname === '/api/dashboard' && req.method === 'GET') {

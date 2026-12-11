@@ -1,5 +1,6 @@
 import { areaGeometry, areaCenter } from './public/satellite-geometry.js';
 import { buildSatelliteReport, reportPeriod } from './reports.mjs';
+import { remoteSensingService } from './remote-sensing.mjs';
 export const SATELLITE_APP='aitue-reporte-satelital';
 const MINUTE=60000;
 const identity='AITUECentral/0.1 (+https://github.com/Ukinaut/App-Aitue-Center)';
@@ -118,17 +119,28 @@ export function createSatelliteService({fetcher=fetch,now=Date.now}={}){
   return {events,weather,search};
 }
 export const satelliteService=createSatelliteService();
-export async function handleSatellite({actor,url,method,send,fail,service=satelliteService}){
+export async function handleSatellite({actor,url,method,send,fail,res,service=satelliteService,remote=remoteSensingService}){
   if(actor.role!=='superadmin'&&!actor.apps.includes(SATELLITE_APP))fail(403,'No tenés acceso a Reporte satelital.');
   if(method!=='GET')fail(405,'Esta aplicación permite consultar información.');
   const route=url.pathname.slice('/api/satellite/'.length);
+  const coordinate=(name,max,precision=4)=>{const value=url.searchParams.get(name);if(value===null||!value.trim()||!Number.isFinite(Number(value))||Math.abs(Number(value))>max)fail(400,'Coordenadas inválidas.');return Number(Number(value).toFixed(precision));};
   if(route==='report'){reportPeriod(url.searchParams,7);return send(200,buildSatelliteReport(await service.events({includeAreas:false}),url.searchParams));}
   if(route==='events')return send(200,await service.events());
   if(route==='weather'){
-    const coordinate=(name,max)=>{const value=url.searchParams.get(name);if(value===null||!value.trim()||!Number.isFinite(Number(value))||Math.abs(Number(value))>max)fail(400,'Coordenadas inválidas.');return Number(Number(value).toFixed(2));};
-    const lat=coordinate('lat',90),lon=coordinate('lon',180),result=await service.weather(lat,lon);
+    const lat=coordinate('lat',90,2),lon=coordinate('lon',180,2),result=await service.weather(lat,lon);
     if(result.status==='unavailable')fail(503,'No se pudo consultar el clima. Volvé a intentarlo.');
     return send(200,result);
+  }
+  if(route==='point-remote'){
+    const lat=coordinate('lat',85,4),lon=coordinate('lon',180,4);
+    return send(200,await remote.analyzeWellOptical({wellId:`pt_${lat}_${lon}`,lat,lon}));
+  }
+  if(route==='point-remote-image'){
+    const lat=coordinate('lat',85,4),lon=coordinate('lon',180,4);
+    const itemId=url.searchParams.get('item')||'',mode=url.searchParams.get('mode')||'rgb';
+    const buf=await remote.fetchWellOpticalImage({lat,lon,itemId,mode});
+    res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'private, max-age=3600'});
+    return res.end(buf);
   }
   if(route==='search'){
     const q=(url.searchParams.get('q')||'').trim();if(q.length<3||q.length>120)fail(400,'Ingresá entre 3 y 120 caracteres para buscar una ubicación.');

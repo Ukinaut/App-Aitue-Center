@@ -77,6 +77,10 @@ test('Reporte satelital: registro idempotente y permiso validado antes de consul
   assert.equal((await request('usuario',[SATELLITE_APP],'weather?lat=-34.567891&lon=-58.4')).data.lat,-34.57);
   await assert.rejects(request('superadmin',[],'events','POST'),e=>e.status===405);
   await assert.rejects(request('superadmin',[],'unknown'),e=>e.status===404);
+  const fakeRemote={analyzeWellOptical:async({lat,lon})=>({lat,lon,scenes:[]}),fetchWellOpticalImage:async()=>Buffer.from('png')};
+  const ptRes=await handleSatellite({actor:{role:'usuario',apps:[SATELLITE_APP]},url:new URL('http://localhost/api/satellite/point-remote?lat=-45.8&lon=-67.5'),method:'GET',send:(status,data)=>({status,data}),fail,service,remote:fakeRemote});
+  assert.equal(ptRes.status,200);assert.equal(ptRes.data.lat,-45.8);
+  await assert.rejects(handleSatellite({actor:{role:'usuario',apps:[SATELLITE_APP]},url:new URL('http://localhost/api/satellite/point-remote?lat=99&lon=0'),method:'GET',send:(status,data)=>({status,data}),fail,service,remote:fakeRemote}),e=>e.status===400);
 });
 
 test('Reporte satelital: sesión, lanzamiento y revocación de acceso por HTTP',async t=>{
