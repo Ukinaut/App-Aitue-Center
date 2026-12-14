@@ -29,7 +29,7 @@ mkdirSync(dataDir, { recursive: true });
 if(existsSync(path.join(dataDir,'.restore-incomplete')))throw Error('La carpeta contiene una restauración incompleta. Elegí una restauración verificada.');
 const industryStore=createIndustryStore({dataDir});
 const db = new DatabaseSync(path.join(dataDir, 'aitue.sqlite'));
-db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4000;
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL, parent_id TEXT REFERENCES users(id), can_create INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS apps (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, url TEXT NOT NULL, color TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS grants (user_id TEXT REFERENCES users(id), app_id TEXT REFERENCES apps(id), PRIMARY KEY(user_id,app_id));

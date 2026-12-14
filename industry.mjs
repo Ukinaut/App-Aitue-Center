@@ -45,6 +45,8 @@ export const ENVIRONMENTAL_MATRIX=[
 ];
 export function createIndustryStore({dataDir}){
   let cache;
+  const evictTimer=setInterval(()=>{if(cache?.lookupExpires&&cache.lookupExpires<=Date.now()){cache.territoryMap=null;cache.followupMap=null;cache.lookupExpires=0;}},120000);
+  evictTimer.unref();
   function dataset(){
     const pointer=path.join(dataDir,'industries','catalog.json');if(!existsSync(pointer))return null;
     const {directory}=JSON.parse(readFileSync(pointer,'utf8'));if(!/^argentina-petrolera-chubut-[a-f0-9]{16}$/.test(directory))throw Error('Catálogo de datos inválido.');
@@ -52,23 +54,53 @@ export function createIndustryStore({dataDir}){
     cache?.index.close();cache?.source.close();
     const root=path.join(dataDir,'industries',directory),manifest=JSON.parse(readFileSync(path.join(root,'manifest.json'),'utf8'));
     const index=new DatabaseSync(path.join(root,'index.sqlite'),{readOnly:true}),source=new DatabaseSync(path.join(root,'source.sqlite'),{readOnly:true});
-    index.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');source.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
-    cache={directory,root,manifest,index,source,territoryMap:null,followupMap:null};return cache;
+    index.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4000;');source.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4000;');
+    cache={directory,root,manifest,index,source,territoryMap:null,followupMap:null,lookupExpires:0};return cache;
   }
   function loadTerritoryLookup(d){
-    if(d.territoryMap&&d.followupMap)return {territoryMap:d.territoryMap,followupMap:d.followupMap};
+    const now=Date.now();
+    if(d.territoryMap&&d.followupMap&&d.lookupExpires>now)return {territoryMap:d.territoryMap,followupMap:d.followupMap};
     const territoryMap=new Map(),followupMap=new Map();
-    try{
-      for(const r of all(d.source,'SELECT * FROM relaciones_territoriales_chubut')){
-        territoryMap.set(String(r.id_pozo),r);
-      }
-    }catch{}
-    try{
-      for(const r of all(d.source,'SELECT * FROM seguimiento_inactivos')){
-        followupMap.set(String(r.id_pozo),r);
-      }
-    }catch{}
-    d.territoryMap=territoryMap;d.followupMap=followupMap;
+    const pickCols=(table,wanted)=>{
+      try{
+        const cols=new Set(all(d.source,`PRAGMA table_info(${table})`).map(c=>c.name));
+        return wanted.filter(c=>cols.has(c));
+      }catch{return [];}
+    };
+    const tCols=pickCols('relaciones_territoriales_chubut',['id_pozo','cuenca_hidrica_provincial','cuerpo_agua_nombre','dist_cuerpo_agua_m','urbana_nombre','dist_urbana_m','localidad_nombre','dist_localidad_m']);
+    if(tCols.includes('id_pozo')){
+      try{
+        // Intern repeated strings (basin/city names) to keep V8 heap tiny across 22k+ wells.
+        const internMap=new Map();
+        const intern=v=>{if(!v)return null;const s=String(v);let r=internMap.get(s);if(r===undefined){r=s;internMap.set(s,r);}return r;};
+        const round=v=>v!==null&&v!==undefined&&Number.isFinite(Number(v))?Math.round(Number(v)):null;
+        for(const r of all(d.source,`SELECT ${tCols.join(',')} FROM relaciones_territoriales_chubut`)){
+          territoryMap.set(String(r.id_pozo),{
+            cuenca_hidrica_provincial:intern(r.cuenca_hidrica_provincial),
+            cuerpo_agua_nombre:intern(r.cuerpo_agua_nombre),
+            dist_cuerpo_agua_m:round(r.dist_cuerpo_agua_m),
+            urbana_nombre:intern(r.urbana_nombre),
+            dist_urbana_m:round(r.dist_urbana_m),
+            localidad_nombre:intern(r.localidad_nombre),
+            dist_localidad_m:round(r.dist_localidad_m)
+          });
+        }
+      }catch{}
+    }
+    const fCols=pickCols('seguimiento_inactivos',['id_pozo','prioridad_revision','estado_relevamiento_campo','danio_ambiental_documentado','causa_judicial_documentada']);
+    if(fCols.includes('id_pozo')){
+      try{
+        for(const r of all(d.source,`SELECT ${fCols.join(',')} FROM seguimiento_inactivos`)){
+          followupMap.set(String(r.id_pozo),{
+            prioridad_revision:r.prioridad_revision||null,
+            estado_relevamiento_campo:r.estado_relevamiento_campo||null,
+            danio_ambiental_documentado:r.danio_ambiental_documentado||null,
+            causa_judicial_documentada:r.causa_judicial_documentada||null
+          });
+        }
+      }catch{}
+    }
+    d.territoryMap=territoryMap;d.followupMap=followupMap;d.lookupExpires=now+10*60000;
     return {territoryMap,followupMap};
   }
   function liabilities(params){
@@ -192,7 +224,7 @@ export function createIndustryStore({dataDir}){
       table:{columns:[['area','Área'],['wells','Pozos'],['followup','Con seguimiento'],['images','Con imagen'],['fractured','Con fractura declarada']],rows:all(d.index,`SELECT COALESCE(NULLIF(area,''),'Sin informar') area,COUNT(*) wells,SUM(followup) followup,SUM(has_image) images,SUM(has_fracture) fractured FROM wells ${where} GROUP BY area ORDER BY wells DESC,area`,...values)}};
   }
   function original(kind){const d=requireData(),file=d.manifest.files.find(f=>f.kind===kind);return file?{path:path.join(d.root,kind==='database'?'source.sqlite':'original-map.html'),name:file.name}:null;}
-  return {catalog,summary,wells,map,zones,detail,sources,layer,image,original,report,liabilities,close(){cache?.index.close();cache?.source.close();cache=null;}};
+  return {catalog,summary,wells,map,zones,detail,sources,layer,image,original,report,liabilities,close(){clearInterval(evictTimer);cache?.index.close();cache?.source.close();cache=null;}};
 }
 export function handleIndustry({store,actor,url,method,send,fail,res,remote=remoteSensingService}){
   if(actor.role!=='superadmin'&&!actor.apps.includes(SATELLITE_APP))fail(403,'No tenés acceso a los paneles sectoriales de Reporte satelital.');

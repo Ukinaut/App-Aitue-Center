@@ -88,9 +88,11 @@ export function createRemoteSensingService({ fetcher = fetch, now = Date.now } =
     return null;
   }
 
-  function setCached(cache, key, value, ttlMs, maxSize = 160) {
-    cache.set(key, { value, until: now() + ttlMs });
-    if (cache.size > maxSize) cache.delete(cache.keys().next().value);
+  function setCached(cache, key, value, ttlMs, maxSize = 60) {
+    const t = now();
+    for (const [k, v] of cache) if (v.until <= t) cache.delete(k);
+    cache.set(key, { value, until: t + ttlMs });
+    while (cache.size > maxSize) cache.delete(cache.keys().next().value);
   }
 
   async function postJson(url, payload, timeoutMs = 15000) {
@@ -274,7 +276,7 @@ export function createRemoteSensingService({ fetcher = fetch, now = Date.now } =
     if (buf.length < 100 || buf.length > 3 * 1024 * 1024) {
       throw Object.assign(Error('Recorte satelital inválido.'), { status: 502 });
     }
-    setCached(imgCache, cacheKey, buf, 60 * MINUTE, 120);
+    setCached(imgCache, cacheKey, buf, 20 * MINUTE, 30);
     return buf;
   }
 
